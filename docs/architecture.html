@@ -699,13 +699,14 @@ command = "claude-agent-acp"
     <li><b>Chromium inside a GPUI window.</b> This is the least proven part. Chromium's embedding framework and GPUI each expect to own the macOS application and its event loop, and its docs say extensions work only when it draws into a view of its own. An investigation opens milestone 3. The fallback is Chromium in a process of its own whose view the app places in the pane.</li>
     <li><b>Chromium's weight.</b> It adds a framework of some hundreds of megabytes to the app, and Chromium's own third-party notices, some of them LGPL, to what ships. Ghostinshell's code stays MIT. Confirm you accept both.</li>
     <li><b>Cookie import.</b> The one Rust library found for it has a non-standard licence, so the readers are written here. Say which browsers come first; Chrome and Safari are my first values.</li>
-    <li><b>Who may connect to the socket.</b> The default lets in only processes started inside a pane.</li>
+    <li><b>Who may connect to the socket</b> is settled: it is in the prototype, and the default lets in only processes started inside a pane. A command run from another terminal is refused unless you set <code>access = "user"</code>.</li>
     <li><b>Updating the daemon</b> without ending the shells it holds is not designed yet. Until it is, an update that changes the daemon ends them.</li>
     <li><b>The simulator's touch</b> goes through a private Apple interface that can break with an Xcode update. An investigation opens the simulator part of milestone 4.</li>
     <li><b>Agent adapters, for the chat tab only.</b> Running <code>claude</code> or <code>codex</code> in a terminal tab needs nothing extra. The chat tab draws messages, tool calls and permission buttons itself, so it needs the agent to send structured messages instead of a terminal screen, and Claude Code and Codex do that through <code>claude-agent-acp</code> and <code>codex-acp</code>, which you install. Ending and resuming an idle agent works only for an agent that says it can resume.</li>
-    <li><b>Zig on every build machine.</b> The Rust binding builds libghostty-vt with Zig 0.17.</li>
+    <li><b>Zig on every build machine.</b> The Rust binding builds libghostty-vt with Zig 0.17. Zig 0.17.1 is installed on this Mac; the check on GitHub installs its own.</li>
     <li><b>The first values:</b> the names <code>gisd</code> and <code>gis</code>, macOS 14, the five memory budgets, 512 MB for hidden pages, 30 minutes before a workspace hibernates, 15 minutes before an idle agent ends, 5 MB for a text file.</li>
-    <li><b>The GitHub repository</b> <code>ghostinshell</code> does not exist yet. Nothing is committed or pushed.</li>
+    <li><b>The GitHub repository</b> exists and is private. A private repository pays for macOS minutes on GitHub Actions, and an MIT project is usually public: say when it should open.</li>
+    <li><b>The window's blur.</b> Whether the blur behind the sidebars can be set to your value of 50 is not confirmed yet; an issue of the prototype checks it.</li>
   </ol>
 </section>
 
