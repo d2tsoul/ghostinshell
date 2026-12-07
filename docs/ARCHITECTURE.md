@@ -85,7 +85,7 @@ Under `crates/`. A crate depends only on the crates listed for it. A new depende
 | `gis-sim` | The list of simulators, the helper process, frames in, touches and keys out | nothing of ours |
 | `gisd` (binary) | The daemon: the live tree, sessions, agents, the socket, who may connect | `gis-core`, `gis-proto`, `gis-term`, `gis-config`, `gis-git`, `gis-agent`, `gis-usage` |
 | `gis-ui` | GPUI views: the workspace sidebar, panes and tab bars, one view per tab kind, the file tree, the command palette, the task manager, drag and drop | `gis-core`, `gis-proto`, `gis-term`, `gis-config`, `gis-files`, `gis-git`, `gis-browser`, `gis-sim`, `gis-usage` |
-| `ghostinshell` (binary) | The app: `main`, the menu, wiring, starting `gisd` when it is not running | `gis-ui` |
+| `ghostinshell` (binary) | The app: `main`, the menu, wiring, starting `gisd` when it is not running | `gis-ui`, `gis-proto` |
 | `gis` (binary) | The command line: one command per action, `gis mcp`, `gis top`, `gis docs` | `gis-core`, `gis-proto` |
 
 Every crate but `gis-ui`, `gis-browser` and `ghostinshell` runs its tests without a window.
