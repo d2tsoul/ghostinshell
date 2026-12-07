@@ -295,7 +295,7 @@ Later, outside these milestones: Linux; notification rings and the unread list; 
 | Library | Use | Licence | Link |
 |---|---|---|---|
 | libghostty-vt 1.0.2 | Terminal parser, screen state, scrollback, render state, key and mouse encoding | MIT | https://libghostty.tip.ghostty.org/ |
-| `libghostty-vt` (crate) | Safe Rust API over it; its `main` pins `vt-1.0.2`. The build needs Zig 0.17 | MIT or Apache-2.0 | https://github.com/uzaaft/libghostty-rs |
+| `libghostty-vt` (crate) | Safe Rust API over it, from a pinned commit of branch `master`, which pins `vt-1.0.2`. The build needs Zig 0.17 | MIT or Apache-2.0 | https://github.com/uzaaft/libghostty-rs |
 | `gpui-kit` 0.13 | GPUI and its components: dock layout, tabs, tree, virtual list, code view, Markdown renderer, themes, headless UI tests | Apache-2.0 | https://github.com/longbridge/gpui-kit |
 | GPUI | The UI framework under the kit | Apache-2.0 | https://github.com/zed-industries/gpui |
 | `portable-pty` 0.9 | Starts the shell on a PTY | MIT | https://crates.io/crates/portable-pty |
@@ -304,6 +304,9 @@ Later, outside these milestones: Linux; notification rings and the unread list; 
 | `agent-client-protocol` 5.6 | The protocol types and client for agent chat | Apache-2.0 | https://github.com/agentclientprotocol/rust-sdk |
 | `rmcp` 3.12 | The MCP server behind `gis mcp` | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
 | `clap` 4.6 | The `gis` command line | MIT or Apache-2.0 | https://crates.io/crates/clap |
+| `serde` 1.0 | Derives the encoding of protocol messages and the config | MIT or Apache-2.0 | https://crates.io/crates/serde |
+| `serde_json` 1.0 | JSON on the socket between `gisd` and its clients | MIT or Apache-2.0 | https://crates.io/crates/serde_json |
+| `libc` 0.2 | Calls to the system the standard library lacks | MIT or Apache-2.0 | https://crates.io/crates/libc |
 | `sysinfo` 0.40 | CPU and memory of processes for the task manager | MIT | https://crates.io/crates/sysinfo |
 | `similar` 3.2 | Diff of two texts | Apache-2.0 | https://crates.io/crates/similar |
 | `toml` 1.2 | Reads the config file | MIT or Apache-2.0 | https://crates.io/crates/toml |
