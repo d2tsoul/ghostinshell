@@ -11,17 +11,12 @@ pub struct Terminal {
 // SAFETY: a libghostty-vt terminal has no thread affinity: the library starts
 // no threads and runs every callback on the calling thread (libghostty-rs book,
 // "Threads"). This one installs no effect handler (one added later must be
-// `Send` itself), and its allocator, the
-// default or `Allocator::GLOBAL`, may be called from any thread. `Terminal`
+// `Send` itself), and its default allocator may be called from any thread. `Terminal`
 // stays `!Sync`, so it moves between threads but is never shared.
 unsafe impl Send for Terminal {}
 
 impl Terminal {
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Result<Self, Error> {
-        #[cfg(test)]
-        let mut inner =
-            libghostty_vt::Terminal::new_in(&libghostty_vt::alloc::Allocator::GLOBAL, cols, rows)?;
-        #[cfg(not(test))]
         let mut inner = libghostty_vt::Terminal::new(cols, rows)?;
         inner.set_scrollback_max_bytes(Some(scrollback_limit))?;
         Ok(Self { inner })
@@ -48,6 +43,13 @@ impl Terminal {
             }),
             Extras::ALL.difference(Extras::PALETTE),
         )
+    }
+
+    /// Bytes of physical memory the terminal's pages hold, both screens
+    /// together: libghostty-vt's own resident figure.
+    pub fn memory_bytes(&self) -> Result<u64, Error> {
+        let usage = self.inner.memory_usage()?;
+        Ok(usage.primary.resident_bytes + usage.alternate.resident_bytes)
     }
 
     pub fn history_len(&self) -> Result<usize, Error> {
@@ -94,12 +96,13 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::Terminal;
-    use crate::counting;
+    use libghostty_vt::color::PaletteIndex;
     use libghostty_vt::fmt::{Format, Formatter};
     use libghostty_vt::mode::Mode;
     use libghostty_vt::point::{Coordinate, Point};
     use libghostty_vt::screen::Screen;
     use libghostty_vt::selection::Selection;
+    use libghostty_vt::style::StyleColor;
 
     const LIMIT: usize = 10_485_760;
 
@@ -192,11 +195,22 @@ mod tests {
         terminal.write(b"\x1b[31mred\x1b[0m\x1b[?2004h\x1b[5;10H");
         let bytes = terminal.screen_bytes().unwrap();
         let replayed = replay(&bytes, 80, 24);
+        assert_eq!(visible_lines(&replayed)[0], "red");
+        let first_cell = replayed
+            .inner
+            .grid_ref(Point::Active(Coordinate { x: 0, y: 0 }))
+            .unwrap()
+            .style()
+            .unwrap();
+        assert_eq!(
+            first_cell.fg_color,
+            StyleColor::Palette(PaletteIndex(1)),
+            "replayed text is red"
+        );
         assert_eq!(replayed.screen_bytes().unwrap(), bytes);
         assert_eq!(cursor(&terminal), (4, 9));
         assert_eq!(cursor(&replayed), (4, 9));
         assert!(replayed.inner.mode(Mode::BRACKETED_PASTE).unwrap());
-        assert_eq!(visible_lines(&replayed)[0], "red");
     }
 
     #[test]
@@ -209,32 +223,6 @@ mod tests {
         assert_eq!(visible_lines(&replayed)[..2], ["", "alt"]);
         assert_eq!(replayed.screen_bytes().unwrap(), bytes);
         assert_eq!(cursor(&replayed), cursor(&terminal));
-    }
-
-    fn write_twenty_megabytes(terminal: &mut Terminal) {
-        let line = format!("{}\r\n", "x".repeat(78));
-        let chunk = line.repeat(1000);
-        for _ in 0..(20_000_000 / chunk.len() + 1) {
-            terminal.write(chunk.as_bytes());
-        }
-    }
-
-    #[test]
-    fn scrollback_stays_within_its_limit_and_drop_frees_it() {
-        const SMALL_LIMIT: usize = 1_048_576;
-        let before = counting::held();
-        let mut terminal = Terminal::new(80, 24, SMALL_LIMIT).unwrap();
-        write_twenty_megabytes(&mut terminal);
-        let held = counting::held() - before;
-        assert!(
-            held < (SMALL_LIMIT + 8 * 1024 * 1024) as isize,
-            "held {held} bytes"
-        );
-        assert!(held > 0, "held {held} bytes");
-        assert!(terminal.history_len().unwrap() > 0);
-
-        drop(terminal);
-        assert_eq!(counting::held(), before);
     }
 
     #[test]

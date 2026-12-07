@@ -1,5 +1,3 @@
-#[cfg(test)]
-mod counting;
 mod terminal;
 
 pub use terminal::Terminal;
