@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghostinshell milestone 1: Working prototype</title>
+<meta name="claude:search" content="Names page for milestone 1 of Ghostinshell, the working prototype: terminals in workspaces, panes and tabs owned by the gisd daemon, so shells and scrollback survive quitting the app. Shows the window, how quitting and reopening works, the 26 briefs and 27 issues in build order beside the architecture with every difference, the Done when sentence, every shared name (crates, types, actions with default keys, protocol messages, files, environment variables), the proofs an agent may run, and the owner's steps.">
+<style>
+/* Layout idea: one reading column, 44rem of text; diagrams and tables may run to 64rem. Mono for names and headings, sans for prose. */
+:root {
+  --bg: #f5f5fa;
+  --surface: #ffffff;
+  --ink: #1b1b27;
+  --muted: #5c5c73;
+  --line: #d8d8e6;
+  --accent: #4a3ecf;
+  --accent-soft: #eceafc;
+  --warn: #8f5400;
+  --warn-soft: #fcefd3;
+  --good: #1f6b4a;
+  --good-soft: #dff3e8;
+  --display: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #13131b;
+    --surface: #1b1b26;
+    --ink: #e7e7f1;
+    --muted: #a1a1b9;
+    --line: #32324a;
+    --accent: #a99dff;
+    --accent-soft: #25233f;
+    --warn: #f0b95a;
+    --warn-soft: #38290d;
+    --good: #7fd6a8;
+    --good-soft: #12301f;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #13131b;
+  --surface: #1b1b26;
+  --ink: #e7e7f1;
+  --muted: #a1a1b9;
+  --line: #32324a;
+  --accent: #a99dff;
+  --accent-soft: #25233f;
+  --warn: #f0b95a;
+  --warn-soft: #38290d;
+  --good: #7fd6a8;
+  --good-soft: #12301f;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 16px;
+  line-height: 1.6;
+}
+main {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2.75rem;
+}
+section, header { display: flex; flex-direction: column; gap: 0.9rem; }
+h1, h2, h3 { font-family: var(--display); font-weight: 600; margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 2rem; line-height: 1.2; }
+h2 { font-size: 1.2rem; padding-top: 0.25rem; }
+h3 { font-size: 0.95rem; padding-top: 0.5rem; }
+p, ul, ol { margin: 0; max-width: 44rem; }
+ul, ol { padding-left: 1.25rem; display: flex; flex-direction: column; gap: 0.35rem; }
+a { color: var(--accent); text-underline-offset: 0.15em; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+code, .mono { font-family: var(--display); font-size: 0.875em; }
+code { background: var(--accent-soft); padding: 0.08em 0.35em; border-radius: 4px; }
+.lede { font-size: 1.1rem; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; padding: 0; max-width: none; flex-direction: row; }
+.chips li { font-family: var(--display); font-size: 0.8rem; border: 1px solid var(--line); background: var(--surface); padding: 0.2rem 0.6rem; border-radius: 999px; }
+.tag { font-family: var(--display); font-size: 0.72rem; padding: 0.1rem 0.5rem; border-radius: 999px; white-space: nowrap; display: inline-block; }
+.first, .t-open { color: var(--warn); background: var(--warn-soft); }
+.t-same { color: var(--good); background: var(--good-soft); }
+.t-diff { color: var(--accent); background: var(--accent-soft); }
+.t-less { color: var(--muted); background: transparent; border: 1px solid var(--line); }
+.note { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; padding: 0.9rem 1.1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.note p, .note ul { max-width: 46rem; }
+figure { margin: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+.frame { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; }
+.frame svg { display: block; width: 100%; min-width: 640px; height: auto; color: var(--ink); font-family: var(--display); }
+figcaption { color: var(--muted); font-size: 0.9rem; max-width: 44rem; }
+.d-box { fill: none; stroke: currentColor; stroke-width: 1.2; }
+.d-soft { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+.d-quiet { fill: none; stroke: currentColor; stroke-width: 1; opacity: 0.35; }
+.d-dash { fill: none; stroke: currentColor; stroke-width: 1; stroke-dasharray: 5 4; opacity: 0.55; }
+.d-line { stroke: currentColor; stroke-width: 1.2; fill: none; }
+.d-thin { stroke: currentColor; stroke-width: 1; fill: none; opacity: 0.35; }
+.d-text { fill: currentColor; font-size: 12px; }
+.d-small { fill: currentColor; font-size: 11px; opacity: 0.7; }
+.d-accent-text { fill: var(--accent); font-size: 12px; font-weight: 600; }
+.tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font-family: var(--display); font-size: 0.78rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
+td:first-child { font-weight: 500; }
+.diff td:first-child { min-width: 8.5rem; }
+.diff td:nth-child(2), .diff td:nth-child(3) { min-width: 16rem; }
+.diff tr.group td { font-family: var(--display); font-size: 0.78rem; font-weight: 600; color: var(--muted); background: var(--bg); letter-spacing: 0.04em; text-transform: uppercase; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+pre { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; font-family: var(--display); font-size: 0.85rem; line-height: 1.55; }
+pre code { background: none; padding: 0; font-size: 1em; }
+.steps { counter-reset: step; list-style: none; padding: 0; gap: 0.6rem; max-width: none; }
+.steps > li { counter-increment: step; display: grid; grid-template-columns: 2rem 1fr; gap: 0.25rem 0.5rem; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 0.7rem 0.9rem; }
+.steps > li::before { content: counter(step); font-family: var(--display); color: var(--accent); font-weight: 600; }
+.steps b { font-family: var(--display); font-weight: 600; }
+.steps .ms { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.steps .ms ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.3rem; max-width: 52rem; }
+.steps .ms ul b { font-family: inherit; }
+.steps .done { margin: 0; max-width: 52rem; border-top: 1px solid var(--line); padding-top: 0.5rem; color: var(--muted); }
+.steps .done b { color: var(--ink, inherit); }
+.legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; font-size: 0.88rem; color: var(--muted); max-width: none; }
+.owner { border-left: 3px solid var(--warn); padding-left: 1rem; }
+footer { color: var(--muted); font-size: 0.85rem; }
+/* Added for this page: one fill per bullet of the milestone in the build figure. */
+.l-sk { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; }
+.l-term { fill: var(--good-soft); stroke: var(--good); stroke-width: 1; }
+.l-ws { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1; }
+.l-act { fill: var(--surface); stroke: currentColor; stroke-width: 1; }
+.l-own { fill: none; stroke: var(--warn); stroke-width: 1.2; stroke-dasharray: 4 3; }
+.sw { display: inline-block; width: 0.9rem; height: 0.9rem; border-radius: 3px; vertical-align: -0.1rem; margin-right: 0.35rem; border: 1px solid var(--line); }
+.sw.sk { background: var(--accent-soft); border-color: var(--accent); }
+.sw.term { background: var(--good-soft); border-color: var(--good); }
+.sw.ws { background: var(--warn-soft); border-color: var(--warn); }
+.sw.act { background: var(--surface); border-color: var(--ink); }
+.sw.own { background: transparent; border: 1.5px dashed var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Milestone 1: Working prototype</h1>
+  <p class="lede">Terminals in workspaces, panes and tabs, owned by the daemon. You open the app, split it, run <code>claude</code>, quit, open it again, and every shell is still there with its history.</p>
+  <ul class="chips">
+    <li>29 issues: 27 written, 2 owner briefs</li>
+    <li>2 wait for you</li>
+    <li>libghostty-vt 1.0.2</li>
+    <li>gpui-kit 0.13.0</li>
+    <li>macOS</li>
+  </ul>
+  <p>Written 7 December 2026 from <code>docs/ARCHITECTURE.md</code> version 5. Nothing has merged yet and the team had no issues. A value tagged <span class="tag first">first value</span> is a starting point you have not set.</p>
+</header>
+
+<section>
+  <h2>What you will see</h2>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 300" role="img" aria-label="The milestone 1 window: workspaces on the left, each row with a title, a directory and a git branch. The rest is split into three panes, each with its own tab bar of terminal tabs; one tab runs claude. There is no file tree yet.">
+        <rect class="d-box" x="1" y="1" width="758" height="298" rx="8"/>
+        <line class="d-line" x1="160" y1="1" x2="160" y2="299"/>
+        <text class="d-small" x="14" y="22">WORKSPACES</text>
+        <rect class="d-soft" x="10" y="32" width="140" height="48" rx="6"/>
+        <text class="d-accent-text" x="20" y="51">Workspace 1</text>
+        <text class="d-small" x="20" y="68">~/code/api · main</text>
+        <rect class="d-quiet" x="10" y="88" width="140" height="48" rx="6"/>
+        <text class="d-text" x="20" y="107">Workspace 2</text>
+        <text class="d-small" x="20" y="124">~/notes</text>
+        <text class="d-small" x="14" y="286">cmd+n adds one</text>
+
+        <line class="d-line" x1="460" y1="1" x2="460" y2="299"/>
+        <line class="d-line" x1="460" y1="160" x2="759" y2="160"/>
+
+        <line class="d-thin" x1="160" y1="28" x2="460" y2="28"/>
+        <rect class="d-soft" x="166" y="5" width="52" height="23" rx="4"/>
+        <text class="d-accent-text" x="178" y="21">zsh</text>
+        <text class="d-text" x="232" y="21">zsh</text>
+        <text class="d-small" x="272" y="21">+</text>
+        <text class="d-text" x="172" y="56">~/code/api % cargo test</text>
+        <text class="d-text" x="172" y="74">test result: ok. 41 passed</text>
+        <text class="d-text" x="172" y="92">~/code/api % ▌</text>
+
+        <line class="d-thin" x1="460" y1="28" x2="759" y2="28"/>
+        <rect class="d-soft" x="466" y="5" width="66" height="23" rx="4"/>
+        <text class="d-accent-text" x="474" y="21">claude</text>
+        <text class="d-text" x="546" y="21">zsh</text>
+        <text class="d-small" x="586" y="21">+</text>
+        <text class="d-text" x="472" y="56">&gt; fix the failing test</text>
+        <text class="d-small" x="472" y="74">Reading src/lib.rs…</text>
+
+        <line class="d-thin" x1="460" y1="187" x2="759" y2="187"/>
+        <rect class="d-soft" x="466" y="164" width="52" height="23" rx="4"/>
+        <text class="d-accent-text" x="478" y="180">zsh</text>
+        <text class="d-small" x="532" y="180">+</text>
+        <text class="d-text" x="472" y="212">~/code/api % git log</text>
+
+        <text class="d-small" x="172" y="286">cmd+d splits right · cmd+shift+d splits down · cmd+t adds a tab</text>
+      </svg>
+    </div>
+    <figcaption>One window. The left sidebar lists workspaces with title, directory and branch. Each pane has its own tab bar of terminal tabs. The file tree, other tab kinds and the config file come in later milestones.</figcaption>
+  </figure>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 170" role="img" aria-label="Three steps. While the app runs it talks to gisd, which owns the shells. After cmd+q the app is gone and gisd keeps every shell and its scrollback. When the app opens again it reads the tree from gisd and attaches to each visible terminal.">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <text class="d-small" x="10" y="18">1 · WORKING</text>
+        <rect class="d-soft" x="10" y="30" width="100" height="40" rx="6"/>
+        <text class="d-accent-text" x="60" y="55" text-anchor="middle">app</text>
+        <rect class="d-soft" x="140" y="30" width="100" height="40" rx="6"/>
+        <text class="d-accent-text" x="190" y="55" text-anchor="middle">gisd</text>
+        <line class="d-line" x1="112" y1="50" x2="138" y2="50" marker-start="url(#arr)" marker-end="url(#arr)"/>
+        <text class="d-small" x="190" y="92" text-anchor="middle">shells · scrollback</text>
+
+        <text class="d-small" x="270" y="18">2 · AFTER CMD+Q</text>
+        <rect class="d-dash" x="270" y="30" width="100" height="40" rx="6"/>
+        <text class="d-small" x="320" y="55" text-anchor="middle">app gone</text>
+        <rect class="d-soft" x="400" y="30" width="100" height="40" rx="6"/>
+        <text class="d-accent-text" x="450" y="55" text-anchor="middle">gisd</text>
+        <text class="d-small" x="450" y="92" text-anchor="middle">shells keep running</text>
+
+        <text class="d-small" x="530" y="18">3 · REOPENED</text>
+        <rect class="d-soft" x="530" y="30" width="100" height="40" rx="6"/>
+        <text class="d-accent-text" x="580" y="55" text-anchor="middle">app</text>
+        <rect class="d-soft" x="650" y="30" width="100" height="40" rx="6"/>
+        <text class="d-accent-text" x="700" y="55" text-anchor="middle">gisd</text>
+        <line class="d-line" x1="632" y1="50" x2="648" y2="50" marker-start="url(#arr)" marker-end="url(#arr)"/>
+        <text class="d-small" x="640" y="92" text-anchor="middle">get-tree · attach · screen bytes</text>
+
+        <text class="d-small" x="10" y="130">Proof an agent can run: gis tree prints the same pids in steps 1 and 3.</text>
+        <text class="d-small" x="10" y="150">The daemon is started by the app the first time and never stopped by it.</text>
+      </svg>
+    </div>
+    <figcaption>The shells live in <code>gisd</code>, not in the app. The app only mirrors the visible screen, so quitting it loses nothing.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>1 · The path, in build order</h2>
+  <p class="legend">
+    <span><span class="sw sk"></span>Skeleton</span>
+    <span><span class="sw term"></span>One terminal</span>
+    <span><span class="sw ws"></span>Workspaces, panes and tabs</span>
+    <span><span class="sw act"></span>Actions</span>
+    <span><span class="sw own"></span>Waits for you</span>
+  </p>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 456" role="img" aria-label="The 29 issues in thirteen waves. Each wave can start when the waves above it have merged; issues in one wave can be built at the same time.">
+        <text class="d-small" x="4" y="30">wave 1</text>
+        <rect class="l-own" x="76" y="14" width="126" height="24" rx="5"/><text class="d-text" x="84" y="30">1 Repository</text>
+        <rect class="l-own" x="210" y="14" width="126" height="24" rx="5"/><text class="d-text" x="218" y="30">2 Claude Code</text>
+
+        <text class="d-small" x="4" y="64">wave 2</text>
+        <rect class="l-sk" x="76" y="48" width="126" height="24" rx="5"/><text class="d-text" x="84" y="64">3 Skeleton</text>
+
+        <text class="d-small" x="4" y="98">wave 3</text>
+        <rect class="l-act" x="76" y="82" width="126" height="24" rx="5"/><text class="d-text" x="84" y="98">4 Action catalog</text>
+        <rect class="l-ws" x="210" y="82" width="126" height="24" rx="5"/><text class="d-text" x="218" y="98">5 Tree as data</text>
+        <rect class="l-sk" x="344" y="82" width="126" height="24" rx="5"/><text class="d-text" x="352" y="98">6 Socket, gis ping</text>
+        <rect class="l-act" x="478" y="82" width="126" height="24" rx="5"/><text class="d-text" x="486" y="98">7 Theme, defaults</text>
+        <rect class="l-term" x="612" y="82" width="126" height="24" rx="5"/><text class="d-text" x="620" y="98">8 Screen as bytes</text>
+
+        <text class="d-small" x="4" y="132">wave 4</text>
+        <rect class="l-term" x="76" y="116" width="126" height="24" rx="5"/><text class="d-text" x="84" y="132">9 Session</text>
+        <rect class="l-sk" x="210" y="116" width="126" height="24" rx="5"/><text class="d-text" x="218" y="132">13 Window</text>
+
+        <text class="d-small" x="4" y="166">wave 5</text>
+        <rect class="l-term" x="76" y="150" width="126" height="24" rx="5"/><text class="d-text" x="84" y="166">27 Working dir</text>
+        <rect class="l-sk" x="210" y="150" width="126" height="24" rx="5"/><text class="d-text" x="218" y="166">14 make app</text>
+
+        <text class="d-small" x="4" y="200">wave 6</text>
+        <rect class="l-term" x="76" y="184" width="126" height="24" rx="5"/><text class="d-text" x="84" y="200">10 Daemon shells</text>
+
+        <text class="d-small" x="4" y="234">wave 7</text>
+        <rect class="l-term" x="76" y="218" width="126" height="24" rx="5"/><text class="d-text" x="84" y="234">11 Attach, stream</text>
+        <rect class="l-act" x="210" y="218" width="126" height="24" rx="5"/><text class="d-text" x="218" y="234">12 gis tree, action</text>
+
+        <text class="d-small" x="4" y="268">wave 8</text>
+        <rect class="l-ws" x="76" y="252" width="126" height="24" rx="5"/><text class="d-text" x="84" y="268">15 Tree events</text>
+        <rect class="l-term" x="210" y="252" width="126" height="24" rx="5"/><text class="d-text" x="218" y="268">17 Terminal paints</text>
+
+        <text class="d-small" x="4" y="302">wave 9</text>
+        <rect class="l-ws" x="76" y="286" width="126" height="24" rx="5"/><text class="d-text" x="84" y="302">55 Layout actions</text>
+        <rect class="l-ws" x="210" y="286" width="126" height="24" rx="5"/><text class="d-text" x="218" y="302">16 Dir, branch, title</text>
+        <rect class="l-term" x="344" y="286" width="126" height="24" rx="5"/><text class="d-text" x="352" y="302">18 Keys, input</text>
+        <rect class="l-term" x="478" y="286" width="126" height="24" rx="5"/><text class="d-text" x="486" y="302">19 Scrollback</text>
+        <rect class="l-term" x="612" y="286" width="126" height="24" rx="5"/><text class="d-text" x="620" y="302">25 make soak</text>
+
+        <text class="d-small" x="4" y="336">wave 10</text>
+        <rect class="l-act" x="76" y="320" width="126" height="24" rx="5"/><text class="d-text" x="84" y="336">20 Hotkeys, chords</text>
+        <rect class="l-term" x="210" y="320" width="126" height="24" rx="5"/><text class="d-text" x="218" y="336">56 Soak growth, CI</text>
+
+        <text class="d-small" x="4" y="370">wave 11</text>
+        <rect class="l-term" x="76" y="354" width="126" height="24" rx="5"/><text class="d-text" x="84" y="370">21 Mouse, copy</text>
+        <rect class="l-act" x="210" y="354" width="126" height="24" rx="5"/><text class="d-text" x="218" y="370">22 Palette</text>
+        <rect class="l-ws" x="344" y="354" width="126" height="24" rx="5"/><text class="d-text" x="352" y="370">24 Panes, tab bars</text>
+
+        <text class="d-small" x="4" y="404">wave 12</text>
+        <rect class="l-ws" x="76" y="388" width="126" height="24" rx="5"/><text class="d-text" x="84" y="404">23 Sidebar</text>
+
+        <text class="d-small" x="4" y="438">wave 13</text>
+        <rect class="l-ws" x="76" y="422" width="126" height="24" rx="5"/><text class="d-text" x="84" y="438">26 Quit and reopen</text>
+
+      </svg>
+    </div>
+    <figcaption>The number is the Linear identifier, <span class="mono">GHO-n</span>. Writers split three briefs: <span class="mono">GHO-27</span> from <span class="mono">GHO-9</span>, <span class="mono">GHO-55</span> (the layout actions) from <span class="mono">GHO-15</span>, and <span class="mono">GHO-56</span> (soak growth and its CI job) from <span class="mono">GHO-25</span>. Rulings 15, 25 and 38 below add the links that put <span class="mono">GHO-24</span> after <span class="mono">GHO-20</span> and <span class="mono">GHO-23</span> after <span class="mono">GHO-24</span>. Five issues start together once the skeleton merges.</figcaption>
+  </figure>
+
+  <div class="tablewrap">
+    <table class="diff">
+      <thead><tr><th>Step</th><th>The architecture says</th><th>This milestone does</th><th>Briefs</th></tr></thead>
+      <tbody>
+        <tr><td>Skeleton</td><td>Cargo workspace, libghostty-vt linked, <code>make check</code>, <code>make app</code>, a macOS check on GitHub Actions, <code>gisd</code> on its socket, an empty window that connects</td><td>The same, plus <code>gis ping</code> as the proof that the daemon answers</td><td class="mono">1, 3, 6, 13, 14</td></tr>
+        <tr><td>One terminal</td><td>Open question 4 checked first; <code>gisd</code> owns the PTY and the terminal; the app attaches and paints; keyboard, mouse, input method, resize, selection, copy and paste, scrollback; <code>make soak</code> with the terminal budgets</td><td>Open question 4 answered from the crate's source (below) and proved by the tests of brief 8; the rest as written</td><td class="mono">8, 9, 27, 10, 11, 17, 18, 19, 21, 25, 56</td></tr>
+        <tr><td>Workspaces, panes, tabs</td><td>The tree in the daemon; sidebar with title, directory, branch; splits both ways; a tab bar per pane; zoom and equalize</td><td>The same. The tree is plain data in <code>gis-core</code> first, so the daemon and the app share it</td><td class="mono">5, 15, 55, 16, 23, 24, 26</td></tr>
+        <tr><td>Actions</td><td>The catalog, hotkeys and chords at the catalog's default keys, the command palette, one built-in theme</td><td>The same, plus <code>gis tree</code> and <code>gis action</code> for proofs, and <code>docs/actions.md</code> checked by a test</td><td class="mono">4, 7, 12, 20, 22</td></tr>
+        <tr><td>Done when</td><td>A person quits and reopens the app and every shell is still running with its scrollback</td><td>Brief 26 proves it with <code>gis tree</code> and a look at the app; the <code>claude</code> part waits for brief 2</td><td class="mono">2, 26</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Every difference from the architecture</h3>
+  <ol>
+    <li><b>Open question 4 is answered</b> without an investigation issue. The crate's <code>fmt::Formatter</code> writes a screen as VT bytes (<code>Format::Vt</code>, with <code>Extras</code> for modes, cursor, palette, scrolling region, tab stops, keyboard modes and charsets), a selection narrows it to some rows, and <code>Point::History</code> with <code>Terminal::scrollback_rows</code> reaches every row of scrollback. Brief 8's tests prove it on a running build.</li>
+    <li><b>Open question 11 is answered too.</b> libghostty-vt limits scrollback in bytes (<code>set_scrollback_max_bytes</code>) or in lines, so <code>scrollback-limit</code> stays in bytes. It exposes OSC 52 clipboard reads and writes as callbacks; this milestone leaves them off.</li>
+    <li><b>The crate's branch is <code>master</code>, not <code>main</code>.</b> Its build pins Ghostty's <code>vt-1.0.2</code> by commit. The workspace depends on the repository at one pinned commit (open question 8).</li>
+    <li><b>GPUI arrives from crates.io</b> as <code>gpui-pre =0.3.16</code>, pinned by <code>gpui-kit 0.13.0</code>. Headless UI tests use <code>gpui-kit</code>'s <code>test-support</code> feature.</li>
+    <li><b>A small <code>gis</code> arrives early:</b> <code>gis ping</code>, <code>gis tree</code> and <code>gis action</code>, so an agent can prove an issue against a running daemon. One command per action, <code>gis mcp</code> and <code>gis docs</code> stay in milestone 2.</li>
+    <li><b><code>docs/actions.md</code> is checked by a test</b> in <code>gis-core</code>, which <code>make check</code> runs. Until <code>gis docs</code> exists, the file is rewritten with <code>UPDATE_ACTIONS_MD=1 cargo test -p gis-core</code>.</li>
+    <li><b>No config file is read.</b> <code>gis_config::Config::default()</code> holds the settings; the TOML file is milestone 2.</li>
+    <li><b>The default font is Menlo 13</b>, not JetBrains Mono: macOS does not ship JetBrains Mono, and its licence (OFL-1.1) is not on the list a bundled file may carry.</li>
+    <li><b>Any process of your user may connect to the socket</b> in this milestone. The socket file is readable by you only; the <code>socket.access</code> check with its default <code>panes</code> is milestone 2.</li>
+    <li><b>No menu bar from the catalog.</b> No milestone lists it. <code>cmd+q</code> quits through the keymap as the action <code>app.quit</code>.</li>
+    <li><b>Splits cannot be resized</b> by dragging or by keys. The milestone lists zoom and equalize only; the architecture's comparison also lists resize.</li>
+    <li><b>The shell starts as a login shell</b> (<code>/bin/zsh -l</code>) with <code>TERM=xterm-256color</code>, so a daemon started from the Dock still finds <code>claude</code> on the <code>PATH</code>. The architecture names neither.</li>
+    <li><b>New dependencies</b> not in the Libraries table: <code>serde</code>, <code>serde_json</code> and <code>libc</code> (MIT or Apache-2.0). Brief 3 adds them to the table.</li>
+    <li><b><code>ghostinshell</code> also depends on <code>gis-proto</code></b>, not on <code>gis-ui</code> alone, because <code>start_daemon</code> asks the socket whether a daemon answers. <span class="mono">GHO-13</span> changes the Crates table in both docs (ruling 12).</li>
+  </ol>
+</section>
+
+<section>
+  <h2>2 · Done when, and out</h2>
+  <div class="note">
+    <p><b>Done when</b> a person opens workspaces, splits panes and opens terminal tabs with hotkeys, runs <code>claude</code> in one, quits the app with <code>cmd+q</code> and opens it again, and every workspace, pane and shell is back with its screen and scrollback, the same processes as <code>gis tree</code> shows before and after.</p>
+    <p><b>Out:</b> the config file, other tab kinds, the file tree, the menu bar, resizing splits, drag and drop, <code>socket.access</code>, and anything after the daemon or the machine restarts.</p>
+  </div>
+</section>
+
+<section>
+  <h2>3 · Names</h2>
+  <p>Every name two briefs share. A writer who needs a name that is missing asks the product owner, who adds it here and on the milestone first.</p>
+
+  <h3>Crates and dependencies</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>In this milestone</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">gis-core</td><td><code>gis_core::tree</code> (the tree as data) and <code>gis_core::actions</code> (the catalog)</td></tr>
+        <tr><td class="mono">gis-proto</td><td>Messages, frames and <code>Client</code></td></tr>
+        <tr><td class="mono">gis-term</td><td><code>Terminal</code>, <code>Pty</code>, <code>Session</code>, key and mouse encoding</td></tr>
+        <tr><td class="mono">gis-config</td><td><code>Config::default()</code>, <code>Theme</code>, <code>Keymap</code>. No file loading</td></tr>
+        <tr><td class="mono">gis-git</td><td><code>gis_git::branch(dir)</code> only</td></tr>
+        <tr><td class="mono">gisd, gis-ui, ghostinshell, gis</td><td>As in the architecture. <code>gis-files</code>, <code>gis-agent</code>, <code>gis-usage</code>, <code>gis-browser</code> and <code>gis-sim</code> are not created yet</td></tr>
+        <tr><td>Root <span class="mono">Cargo.toml</span></td><td><code>members = ["crates/*"]</code>, so a new crate does not touch it; every outside dependency pinned once in <code>[workspace.dependencies]</code></td></tr>
+        <tr><td>Pinned</td><td><code>libghostty-vt</code> from <code>https://github.com/uzaaft/libghostty-rs</code> at one <code>rev</code>; <code>gpui-kit = "=0.13.0"</code>; <code>portable-pty = "0.9"</code>; <code>clap = "4.6"</code>; <code>serde</code>, <code>serde_json</code>, <code>libc</code>. Rust 1.98 in <code>rust-toolchain.toml</code> <span class="tag first">first value</span>; Zig 0.17</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Types</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">Tree, Window, Workspace, Pane, Tab</td><td>In <code>gis_core::tree</code>. One <code>Window</code> in this milestone, with <code>workspaces</code> and <code>selected_workspace</code>. <code>Workspace</code> has <code>title</code>, <code>directory</code>, <code>branch</code>, <code>root</code>, <code>focused_pane</code>, <code>zoomed_pane</code>. <code>Pane</code> has <code>tabs</code> and <code>active_tab</code>. <code>Tab</code> has <code>title</code> and <code>kind</code></td></tr>
+        <tr><td class="mono">SplitTree, Axis</td><td>A leaf is a <code>PaneId</code>; a split has <code>axis</code> (<code>Right</code> or <code>Down</code>), <code>ratio</code> (0.5 when made and after equalize) and two children</td></tr>
+        <tr><td class="mono">TabKind::Terminal</td><td>The only kind made in this milestone; holds the shell's <code>pid</code></td></tr>
+        <tr><td class="mono">WindowId, WorkspaceId, PaneId, TabId</td><td>A <code>u64</code> each, never reused while <code>gisd</code> runs</td></tr>
+        <tr><td class="mono">ActionSpec, CATALOG, RunsIn</td><td>In <code>gis_core::actions</code>: <code>name</code>, <code>title</code>, <code>args</code>, <code>key</code>, <code>help</code>, and <code>runs_in</code> (<code>Daemon</code> or <code>App</code>)</td></tr>
+        <tr><td class="mono">Terminal</td><td><code>gis_term::Terminal</code>: <code>write</code>, <code>screen_bytes</code> (the visible screen as VT bytes with modes and cursor), <code>history_len</code>, <code>history_rows(from, count)</code> (row 0 is the oldest)</td></tr>
+        <tr><td class="mono">Pty, Session</td><td><code>gis_term::Session</code>: <code>spawn</code>, <code>write_input</code>, <code>resize</code>, <code>pid</code>, <code>cwd</code>, <code>close</code>; one reader thread each</td></tr>
+        <tr><td class="mono">Config, Theme, Keymap</td><td><code>gis_config::Config::default()</code>, <code>Theme::ghost_dark()</code>, <code>Keymap</code> built from pairs of key and action name (<code>gis-config</code> depends on no crate of ours)</td></tr>
+        <tr><td class="mono">ClientMessage, DaemonMessage, Frame, Client</td><td>In <code>gis-proto</code>; <code>PROTOCOL_VERSION = 1</code></td></tr>
+        <tr><td class="mono">TerminalElement, TerminalView, Sidebar, PaneView, TabBar, CommandPalette</td><td>Views in <code>gis-ui</code></td></tr>
+        <tr><td class="mono">start_daemon</td><td>In <code>ghostinshell</code>: the one function that finds and starts <code>gisd</code> (macOS now, Linux later)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Actions</h3>
+  <p>The 22 actions of the catalog in this milestone. Keys tagged <span class="tag first">first value</span> are not in the architecture. A chord is two strokes with a space between.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Action</th><th>Default key</th><th>Runs in</th><th>Arguments</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">workspace.new</td><td class="mono">cmd+n</td><td>gisd</td><td>none; makes a workspace with one pane holding one terminal tab and selects it</td></tr>
+        <tr><td class="mono">workspace.close</td><td>none</td><td>gisd</td><td><code>workspace</code>, default the selected one</td></tr>
+        <tr><td class="mono">workspace.rename</td><td>none</td><td>gisd</td><td><code>title</code></td></tr>
+        <tr><td class="mono">workspace.select</td><td>none</td><td>gisd</td><td><code>workspace</code></td></tr>
+        <tr><td class="mono">workspace.next / workspace.previous</td><td class="mono">cmd+alt+down / cmd+alt+up <span class="tag first">first value</span></td><td>gisd</td><td>none</td></tr>
+        <tr><td class="mono">pane.split-right / pane.split-down</td><td class="mono">cmd+d / cmd+shift+d</td><td>gisd</td><td>none; the new pane holds a new terminal tab</td></tr>
+        <tr><td class="mono">pane.focus</td><td>none</td><td>gisd</td><td><code>pane</code></td></tr>
+        <tr><td class="mono">pane.focus-next / pane.focus-previous</td><td class="mono">cmd+] / cmd+[ <span class="tag first">first value</span></td><td>gisd</td><td>none</td></tr>
+        <tr><td class="mono">pane.zoom</td><td class="mono">cmd+k z <span class="tag first">first value</span></td><td>gisd</td><td>none; toggles</td></tr>
+        <tr><td class="mono">pane.equalize</td><td class="mono">cmd+k = <span class="tag first">first value</span></td><td>gisd</td><td>none</td></tr>
+        <tr><td class="mono">tab.new-terminal</td><td class="mono">cmd+t</td><td>gisd</td><td>none; starts in the focused terminal's directory</td></tr>
+        <tr><td class="mono">tab.close</td><td class="mono">cmd+w <span class="tag first">first value</span></td><td>gisd</td><td><code>tab</code>, default the focused one; the last tab closes its pane, the last pane its workspace</td></tr>
+        <tr><td class="mono">tab.select</td><td>none</td><td>gisd</td><td><code>tab</code></td></tr>
+        <tr><td class="mono">tab.next / tab.previous</td><td class="mono">cmd+shift+] / cmd+shift+[ <span class="tag first">first value</span></td><td>gisd</td><td>none</td></tr>
+        <tr><td class="mono">palette.open</td><td class="mono">cmd+shift+p <span class="tag first">first value</span></td><td>app</td><td>none</td></tr>
+        <tr><td class="mono">terminal.copy / terminal.paste</td><td class="mono">cmd+c / cmd+v</td><td>app</td><td>none</td></tr>
+        <tr><td class="mono">app.quit</td><td class="mono">cmd+q</td><td>app</td><td>none; quits the app and leaves <code>gisd</code> running</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>The socket protocol</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td>Socket</td><td><code>~/Library/Application Support/ghostinshell/gisd.sock</code>, file mode 0600 in a 0700 folder. <code>GIS_SOCKET</code> overrides the path for <code>gisd</code>, <code>gis</code>, the app and tests</td></tr>
+        <tr><td>JSON line</td><td>One JSON object per line with a <code>type</code> field</td></tr>
+        <tr><td>Client to daemon</td><td><code>hello {protocol, client}</code>, <code>request {id, action, args}</code>, <code>get-tree {id}</code>, <code>subscribe</code>, <code>attach {tab, cols, rows}</code>, <code>detach {tab}</code>, <code>resize {tab, cols, rows}</code>, <code>rows {id, tab, from, count}</code></td></tr>
+        <tr><td>Daemon to client</td><td><code>hello {protocol, version, pid}</code>, <code>result {id, ok}</code> or <code>result {id, error}</code>, <code>tree {tree}</code> (at once after <code>subscribe</code>, then on every change), <code>screen {tab}</code> and <code>rows {id, tab, from, count, history}</code> each followed by one frame, <code>exited {tab, status}</code></td></tr>
+        <tr><td>Frame</td><td>Byte <code>0x00</code>, tab id as <code>u64</code> big-endian, length as <code>u32</code> big-endian, then the bytes. Daemon to client: output, screen or rows. Client to daemon: input. A JSON line never starts with <code>0x00</code></td></tr>
+        <tr><td>args, ok, error</td><td>As rulings 2 to 5 below: <code>args</code> is an object keyed by the action's arguments, <code>ok</code> an object with the ids an action made or the tree for <code>get-tree</code>, <code>error</code> a string</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Files, commands and the environment</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">Makefile</td><td><code>make check</code> (brief 3), <code>make app</code> (brief 14), <code>make soak</code> (brief 25)</td></tr>
+        <tr><td class="mono">.github/workflows/check.yml</td><td>Job <code>check</code> on a macOS runner with Zig 0.17, runs <code>make check</code>; brief 25 adds a <code>soak</code> job</td></tr>
+        <tr><td class="mono">target/Ghostinshell.app</td><td><code>Contents/MacOS/</code> holds <code>ghostinshell</code>, <code>gisd</code>, <code>gis</code>; bundle id <code>org.ghostinshell.app</code> <span class="tag first">first value</span></td></tr>
+        <tr><td class="mono">docs/actions.md</td><td>Rendered from <code>CATALOG</code>; a <code>gis-core</code> test fails when it differs</td></tr>
+        <tr><td class="mono">~/Library/Logs/ghostinshell/gisd.log</td><td>Where a daemon started by the app writes its output</td></tr>
+        <tr><td class="mono">gis ping</td><td>Prints <code>gisd &lt;version&gt; pid &lt;pid&gt; protocol 1</code></td></tr>
+        <tr><td class="mono">gis tree</td><td>Prints the tree as JSON, with each terminal tab's <code>pid</code></td></tr>
+        <tr><td class="mono">gis action &lt;name&gt; [key=value ...]</td><td>Runs one catalog action and prints its result or its error</td></tr>
+        <tr><td>Shell environment</td><td><code>gisd</code>'s own environment plus <code>GIS_SOCKET</code>, <code>GIS_WORKSPACE_ID</code>, <code>GIS_PANE_ID</code>, <code>GIS_TAB_ID</code>, <code>TERM=xterm-256color</code>, <code>COLORTERM=truecolor</code>, <code>TERM_PROGRAM=ghostinshell</code> <span class="tag first">first value</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Defaults</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+      <tbody>
+        <tr><td>Theme</td><td><code>ghost-dark</code>: 16 terminal colours, foreground, background, cursor, selection, and the sidebar, pane border and tab bar colours <span class="tag first">first value</span></td></tr>
+        <tr><td>Font</td><td>Menlo, 13 <span class="tag first">first value</span></td></tr>
+        <tr><td>Shell</td><td><code>/bin/zsh -l</code>; a new tab starts in the focused terminal's directory, else the home folder</td></tr>
+        <tr><td>Scrollback limit</td><td>10 MB per terminal, in bytes (10,485,760) <span class="tag first">first value</span></td></tr>
+        <tr><td>Workspace title</td><td><code>Workspace &lt;n&gt;</code> until renamed <span class="tag first">first value</span></td></tr>
+        <tr><td>Tab title</td><td>The title the program sets (OSC 0 or 2), else the shell's name</td></tr>
+        <tr><td>Directory and branch</td><td>The focused terminal's directory (OSC 7 when the shell sends it, else the working directory of the shell's foreground process) and <code>git</code>'s branch there</td></tr>
+        <tr><td>Budgets</td><td>The five of <code>docs/ARCHITECTURE.md</code>, with terminal tabs only <span class="tag first">first values</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>3a · Names the issue writers added</h2>
+  <p>From every writer of the milestone, 7 December 2026. They are now the milestone's names.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Issue</th><th>Names</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">GHO-3</td><td><code>[workspace.package]</code> edition 2024, licence MIT; <code>.gitignore</code> holds <code>/target</code>; <code>make check</code> runs <code>cargo fmt --check</code>, <code>cargo clippy --workspace --all-targets -- -D warnings</code>, <code>cargo test --workspace</code></td></tr>
+        <tr><td class="mono">GHO-4</td><td><code>ArgSpec</code> (<code>name</code>, <code>kind</code>, <code>required</code>, <code>help</code>), <code>ArgKind::Id</code> or <code>ArgKind::Text</code>, <code>find(name)</code>, <code>render_markdown()</code>. Required: <code>title</code> on <code>workspace.rename</code> (renames the selected workspace), <code>workspace</code> on <code>workspace.select</code>, <code>pane</code> on <code>pane.focus</code>, <code>tab</code> on <code>tab.select</code>. Optional: <code>workspace</code> on <code>workspace.close</code>, <code>tab</code> on <code>tab.close</code></td></tr>
+        <tr><td class="mono">GHO-5</td><td>One <code>Tree</code> method per daemon action, named after it (<code>Tree::pane_split_right</code>); <code>Tree::set_pid</code>; <code>TreeError</code>; <code>pid: Option&lt;u32&gt;</code>. <code>Workspace &lt;n&gt;</code> counts from <code>gisd</code>'s start; next and previous go depth-first and wrap; focusing a pane or selecting a tab selects its workspace; after a close the right neighbour becomes active</td></tr>
+        <tr><td class="mono">GHO-6</td><td><code>gis_proto::socket_path()</code>; <code>crates/gis-proto/src/message.rs</code>, <code>frame.rs</code>, <code>client.rs</code>; one variant per message, JSON <code>type</code> in kebab-case; <code>gis ping</code> with no daemon prints <code>no gisd answering on &lt;path&gt;</code> and exits 1; <code>crates/gisd/src/server.rs</code></td></tr>
+        <tr><td class="mono">GHO-7</td><td><code>gis_config::Rgb</code>; <code>Config</code> fields <code>theme</code>, <code>font_family</code>, <code>font_size</code> (13.0), <code>shell</code>, <code>shell_args</code> (<code>["-l"]</code>), <code>scrollback_limit</code>; <code>Theme</code> fields <code>name</code>, <code>ansi</code>, <code>foreground</code>, <code>background</code>, <code>cursor</code>, <code>selection</code>, <code>sidebar_background</code>, <code>sidebar_text</code>, <code>sidebar_selected</code>, <code>pane_border</code>, <code>pane_border_focused</code>, <code>tab_bar_background</code>, <code>tab_active</code>, <code>tab_text</code></td></tr>
+        <tr><td class="mono">GHO-8</td><td><code>Terminal::new(cols, rows, scrollback_limit)</code>, <code>Terminal::resize</code>; <code>Terminal</code> is <code>Send</code>; <code>crates/gis-term/src/counting.rs</code></td></tr>
+        <tr><td class="mono">GHO-9</td><td><code>SessionEvent::Output</code>, <code>SessionEvent::Exited</code>; <code>Session::spawn</code> returns the session and a <code>Receiver&lt;SessionEvent&gt;</code>; <code>Session::exit_status</code>; <code>crates/gis-term/tests/session_close.rs</code></td></tr>
+        <tr><td class="mono">GHO-27</td><td><code>Terminal::pwd</code>, <code>Pty::foreground_pid</code>, <code>gis_term::process_cwd</code> in <code>crates/gis-term/src/process_cwd.rs</code>, <code>Session::cwd</code></td></tr>
+        <tr><td class="mono">GHO-10</td><td><code>gisd::daemon::Daemon</code> in <code>crates/gisd/src/daemon.rs</code>; <code>crates/gisd/tests/actions.rs</code></td></tr>
+        <tr><td class="mono">GHO-11</td><td><code>crates/gisd/src/attach.rs</code>; <code>Session::subscribe</code>, <code>Session::unsubscribe</code>; <code>crates/gisd/tests/attach.rs</code></td></tr>
+        <tr><td class="mono">GHO-12</td><td><code>Client::request</code>, <code>Client::get_tree</code>; <code>parse_args</code> in <code>crates/gis/src/args.rs</code>; <code>crates/gis/tests/cli.rs</code></td></tr>
+        <tr><td class="mono">GHO-13</td><td><code>start_daemon</code> in <code>crates/ghostinshell/src/daemon.rs</code>; <code>gis_ui::RootView</code> in <code>crates/gis-ui/src/root_view.rs</code></td></tr>
+        <tr><td class="mono">GHO-14</td><td><code>crates/ghostinshell/macos/Info.plist</code>; <code>make app</code> builds in release</td></tr>
+        <tr><td class="mono">GHO-15</td><td><code>DaemonMessage::Tree</code>, <code>Daemon::tree_changed</code>, <code>Daemon::subscribe(writer)</code> (ruling 34); <code>subscribe</code> sends the current tree at once, then one per change; a failed action sends none; <code>crates/gisd/tests/subscribe.rs</code></td></tr>
+        <tr><td class="mono">GHO-55</td><td>The other 15 daemon actions in <code>Daemon</code>; a split starts its tab's <code>Session</code> in the focused terminal's <code>cwd</code>; <code>crates/gisd/tests/layout.rs</code></td></tr>
+        <tr><td class="mono">GHO-16</td><td><code>gis_git::branch</code> (<code>git symbolic-ref --short HEAD</code>); <code>Terminal::title</code>, <code>Session::title</code> (else the program's file name); <code>Tree::set_tab_title</code>, <code>Tree::set_directory</code>; <code>Daemon::refresh</code> after 200 ms of quiet output <span class="tag first">first value</span></td></tr>
+        <tr><td class="mono">GHO-17</td><td><code>Terminal::update_render_state</code>; <code>gis_term</code> re-exports <code>RenderState</code>; <code>Client::try_clone</code>; <code>gis_ui::terminal_tab</code> in <code>startup.rs</code>; <code>TerminalGrid</code>, <code>TerminalElement</code>, <code>TerminalView</code>, <code>TerminalView::feed</code>; <code>RootView::receive</code> and <code>FakeDaemon</code> (rulings 27, 29); <code>crates/gis-ui/tests/grid_alloc.rs</code></td></tr>
+        <tr><td class="mono">GHO-18</td><td><code>gis_term::KeyPress</code>, <code>KeyEncoder</code> in <code>crates/gis-term/src/key.rs</code>; <code>TerminalView</code> implements <code>EntityInputHandler</code></td></tr>
+        <tr><td class="mono">GHO-19</td><td>The daemon's <code>rows {id, tab, from, count, history}</code> (ruling 30)</td></tr>
+        <tr><td class="mono">GHO-20</td><td><code>gis_config::Keymap::from_pairs</code>, <code>Keymap::press</code>, <code>KeyMatch::{Action, Pending, Cancelled, Unbound}</code>, <code>KeymapError</code>; <code>hotkeys.rs</code> with <code>catalog_keymap</code>, <code>stroke_text</code>, <code>route</code>; <code>RootView::run_action</code>. A key that breaks a chord is dropped</td></tr>
+        <tr><td class="mono">GHO-21</td><td><code>gis_term::MouseEncoder</code> in <code>mouse.rs</code>; <code>Terminal::mouse_tracking</code>, <code>select</code>, <code>selection_text</code>, <code>encode_paste</code></td></tr>
+        <tr><td class="mono">GHO-22</td><td><code>CommandPalette</code> in <code>command_palette.rs</code>; <code>PaletteEvent::Run</code>, <code>PaletteEvent::Dismissed</code>; a query matches when each word is in the title or the name, in catalog order</td></tr>
+        <tr><td class="mono">GHO-23</td><td><code>Sidebar</code>, <code>SidebarRow</code>, <code>sidebar_rows</code> in <code>sidebar.rs</code>; the home folder shows as <code>~</code></td></tr>
+        <tr><td class="mono">GHO-24</td><td><code>WorkspaceView</code>, <code>PaneView</code>, <code>TabBar</code> in <code>workspace_view.rs</code>, <code>pane_view.rs</code>, <code>tab_bar.rs</code>; <code>gis_ui::RunAction</code> in <code>action.rs</code>; <code>RootView::set_tree</code>; a dropped <code>TerminalView</code> sends <code>detach</code></td></tr>
+        <tr><td class="mono">GHO-25</td><td>Soak lines <code>&lt;name&gt; &lt;measure&gt; MB budget &lt;budget&gt; MB ok|FAIL</code>; measures <code>app-idle</code>, <code>gisd-idle</code>, <code>terminal-full</code>; the ignored test <code>soak</code> in <code>crates/gisd/tests/soak.rs</code>; <code>make soak</code> runs <code>make app</code>, then <code>cargo test -p gisd --test soak -- --ignored --nocapture</code></td></tr>
+        <tr><td class="mono">GHO-56</td><td>Measures <code>output-2gb</code>, <code>tabs-1000</code>; CI job <code>soak</code>, <code>timeout-minutes: 45</code> <span class="tag first">first value</span></td></tr>
+        <tr><td class="mono">GHO-26</td><td><code>crates/gisd/tests/reopen.rs</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>Shared files, in merge order</h3>
+  <p>Where two issues in a list have no blocked-by path between them, either may merge first; the second rebases and keeps both changes. <code>Cargo.lock</code> has no order: the second to merge lets <code>cargo</code> write it again (ruling 35).</p>
+  <ul>
+    <li><code>crates/gis-core/src/lib.rs</code>: GHO-4, GHO-5. <code>crates/gis-core/src/tree.rs</code>: GHO-5, GHO-16</li>
+    <li><code>crates/gis-term/src/terminal.rs</code>: GHO-8, GHO-9, GHO-27, GHO-16, GHO-17, GHO-18, GHO-21. <code>lib.rs</code>: GHO-8, GHO-9, GHO-27, GHO-17, GHO-18, GHO-21. <code>session.rs</code>: GHO-9, GHO-27, GHO-11, GHO-16. <code>pty.rs</code>: GHO-9, GHO-27</li>
+    <li><code>crates/gisd/src/server.rs</code>: GHO-6, GHO-10, GHO-11, GHO-15. <code>daemon.rs</code>: GHO-10, GHO-11, GHO-15, GHO-55, GHO-16. <code>attach.rs</code> and <code>tests/attach.rs</code>: GHO-11, GHO-19. <code>tests/soak.rs</code>: GHO-25, GHO-56. <code>Cargo.toml</code>: GHO-6, GHO-10, GHO-16</li>
+    <li><code>crates/gis-proto/src/message.rs</code>: GHO-6, GHO-15, GHO-19. <code>client.rs</code>: GHO-6, GHO-12, GHO-17. <code>Cargo.toml</code>: GHO-6, GHO-15</li>
+    <li><code>crates/gis-ui/src/root_view.rs</code>: GHO-13, GHO-17, GHO-20, GHO-22, GHO-21, GHO-24, GHO-23, GHO-26. <code>lib.rs</code>: GHO-13, GHO-17, GHO-20, GHO-22, GHO-24, GHO-23, GHO-26. <code>terminal_view.rs</code>: GHO-17, GHO-18, GHO-19, GHO-21, GHO-24. <code>terminal_element.rs</code>: GHO-17, GHO-18, GHO-19, GHO-21. <code>Cargo.toml</code>: GHO-13, GHO-17, GHO-20, GHO-24, GHO-23, GHO-26</li>
+    <li><code>crates/ghostinshell/src/main.rs</code>: GHO-13, GHO-17 only (ruling 28)</li>
+    <li><code>crates/gis-config/src/lib.rs</code>: GHO-7, GHO-20. <code>Makefile</code>: GHO-3, GHO-14, GHO-25. <code>.github/workflows/check.yml</code>: GHO-3, GHO-56</li>
+    <li><code>docs/ARCHITECTURE.md</code> and <code>docs/architecture.html</code>: GHO-3, GHO-13</li>
+  </ul>
+</section>
+
+<section>
+  <h2>3b · Rulings</h2>
+  <p>Open points the writers left, settled 7 December 2026. The issue named owns each one. Those tagged <span class="tag first">first value</span> are product choices you may change.</p>
+  <ol>
+    <li><b><code>subscribe</code> and the <code>tree</code> event: GHO-15.</b> It adds <code>DaemonMessage::Tree</code>, answers <code>subscribe</code>, and adds <code>Daemon::tree_changed</code>, which every change to the tree calls.</li>
+    <li><b><code>get-tree</code> is answered with <code>result {id, ok: &lt;tree&gt;}</code>: GHO-10.</b> The <code>tree</code> message is only the event.</li>
+    <li><b><code>args</code> is an object keyed by the action's <code>ArgSpec</code> names: GHO-4, GHO-10.</b> Ids are JSON numbers, text is a JSON string; an unknown, missing or wrong argument is an error naming it.</li>
+    <li><b><code>ok</code> is an object: GHO-10, GHO-15.</b> <code>workspace.new</code> gives <code>{workspace, pane, tab}</code>, a split <code>{pane, tab}</code>, <code>tab.new-terminal</code> <code>{tab}</code>, any other action <code>{}</code>. <code>error</code> is a string.</li>
+    <li><b><code>gis action key=value</code> types a value by the action's <code>ArgSpec</code>, not by its digits: GHO-12.</b></li>
+    <li><b><code>Terminal</code> is <code>Send</code> and has <code>resize</code>: GHO-8.</b> GHO-9 only routes the terminal's query answers to the PTY. GHO-8's reviewer confirms in the crate's source that a terminal may move between threads.</li>
+    <li><b>The daemon's terminal answers terminal queries; the app's mirror answers none: GHO-9, GHO-17.</b></li>
+    <li><b>Tab titles from OSC 0 and 2: GHO-16.</b></li>
+    <li><b>A shell that exits closes its tab</b> after <code>exited</code> reaches attached clients: GHO-11, then GHO-15. <span class="tag first">first value</span></li>
+    <li><b>After the last workspace closes, the window stays open and shows an empty view naming <code>cmd+n</code>: GHO-24.</b> Only at launch does the app send <code>workspace.new</code> by itself (GHO-17). <span class="tag first">first value</span></li>
+    <li><b>Zoom: GHO-5.</b> A split, a focus change to another pane, or closing the zoomed pane clears it; tab changes and equalize keep it.</li>
+    <li><b><code>ghostinshell</code> may depend on <code>gis-proto</code>: GHO-13.</b></li>
+    <li><b>Tests that start a shell set <code>ZDOTDIR</code> to an empty folder</b>, on the shell or on the <code>gisd</code> they start: GHO-9, 10, 11, 25, 26, 27.</li>
+    <li><b>Daemon files:</b> <code>server.rs</code> is GHO-6's, <code>daemon.rs</code> with <code>Daemon</code> GHO-10's, <code>attach.rs</code> GHO-11's.</li>
+    <li><b>GHO-10 waits for GHO-27</b>, because a new tab starts in <code>Session::cwd</code>.</li>
+    <li><b>The shell and its arguments come from <code>Config</code>: GHO-9, GHO-10.</b> The session adds no <code>-l</code> of its own.</li>
+    <li><b>Session output: GHO-9</b> sends events to the one receiver <code>spawn</code> returns; <b>GHO-11</b> adds <code>subscribe</code> and <code>unsubscribe</code> for attached clients.</li>
+    <li><b>A message about a tab the daemon does not hold</b> gets <code>exited {tab}</code> with no status; <code>rows</code> gets an error: GHO-11.</li>
+    <li><b><code>screen_bytes</code> replays the alternate screen</b> when a program such as <code>vim</code> uses it: GHO-8.</li>
+    <li><b>The tree's JSON: GHO-5.</b> serde's derive, snake_case, ids as bare numbers, <code>directory</code> and <code>branch</code> null when unknown.</li>
+    <li><b>Tree methods return the ids they make and the tabs they remove: GHO-5.</b></li>
+    <li><b>Tests use folders under the system temp folder</b>, no <code>tempfile</code> crate, socket paths under 104 bytes: every issue.</li>
+    <li><b>If a GPUI test cannot read what it drew, GHO-13 stops for an investigator</b> before GHO-17, 23 and 24 rely on it.</li>
+    <li><b>This page and <code>architecture.html</code> are republished by the coordinator</b> after the pull requests that change them merge.</li>
+    <li><b>GHO-16 waits for GHO-15</b>, because it reports changes through <code>Daemon::tree_changed</code>.</li>
+    <li><b>A view runs an action one way: <code>RootView::run_action(action, args)</code>, GHO-20.</b> A daemon action goes out as <code>request</code> through <code>Client::send</code>, with no wait. App actions run in the app: <code>app.quit</code> (GHO-20), <code>palette.open</code> (GHO-22), and <code>terminal.copy</code> and <code>terminal.paste</code> on the focused <code>TerminalView</code> (GHO-21, in <code>root_view.rs</code>; no <code>app_actions.rs</code>). The sidebar, tab bars and panes emit <code>gis_ui::RunAction</code> (<code>action.rs</code>, made by GHO-24), and the palette emits <code>PaletteEvent::Run</code>; <code>RootView</code> passes both to <code>run_action</code>.</li>
+    <li><b>One reader thread, one writer: GHO-17.</b> After start-up, <code>main.rs</code>'s one reader thread on <code>Client::try_clone</code> hands every message (with the frame after <code>screen</code> or <code>rows</code>) and every output frame to <code>RootView::receive</code>. It passes frames, <code>screen</code> and <code>rows</code> to the tab's <code>TerminalView::feed</code>. Views write only through <code>Client::send</code> (GHO-6's name) on the <code>Client</code> that <code>RootView</code> holds. Once the reader runs, nothing calls <code>Client::request</code>. GHO-20 writes a <code>result</code> error to stderr.</li>
+    <li><b>The app's <code>subscribe</code>: GHO-24.</b> <code>RootView</code> sends it once when made. <code>RootView::receive</code> hands each <code>tree</code> to <code>RootView::set_tree</code>, which the sidebar (GHO-23) reads. <code>gisd</code> answers <code>subscribe</code> with the current tree at once (GHO-15 as written), so the app sends no <code>get-tree</code> after start-up (GHO-26). <code>main.rs</code> changes in GHO-13 and GHO-17 only.</li>
+    <li><b>A fake daemon for view tests: GHO-17.</b> <code>FakeDaemon</code> in <code>crates/gis-ui/src/fake_daemon.rs</code>, a <code>#[cfg(test)]</code> module. It binds a temporary socket and answers <code>hello</code>, <code>get-tree</code> and <code>subscribe</code> with a given tree and <code>request</code> with a set <code>ok</code>. It records every message and input frame, and sends the frames a test gives. GHO-18 to 24 and GHO-26 use it and add any answer they need. These tests are unit tests inside <code>gis-ui</code>.</li>
+    <li><b>The daemon's <code>rows</code> answer gains <code>history</code>, the tab's <code>history_len</code>: GHO-19.</b> A <code>count</code> of 0 is allowed.</li>
+    <li><b>The wheel:</b> with mouse tracking on it goes to the program (GHO-21); off, it scrolls the scrollback (GHO-19), on the alternate screen too. Whichever merges second keeps both. <span class="tag first">first value</span></li>
+    <li><b>The palette leaves out the actions with a required id</b> (<code>workspace.select</code>, <code>pane.focus</code>, <code>tab.select</code>) and asks for a required text on a second step: GHO-22.</li>
+    <li><b>The app's mirror has scrollback 0: GHO-17.</b> libghostty-vt's <code>set_scrollback_max_bytes</code> says zero turns scrollback off, so <code>Terminal::new(cols, rows, 0)</code> needs no change to GHO-8.</li>
+    <li><b><code>Daemon::subscribe(writer)</code>: GHO-15.</b> It takes the write half of a connection (any <code>Write + Send</code>; one end of <code>UnixStream::pair()</code> in a test). It writes the current tree at once, then each tree <code>tree_changed</code> sends, and drops a subscriber whose write fails. GHO-16's daemon tests subscribe this way.</li>
+    <li><b>Shared files:</b> an issue that changes a file another issue changes, with no blocked-by path between the two, ends with "Shares &lt;file&gt; with &lt;issues&gt;; merge order in the milestone". Between two such issues either may merge first; the second rebases and keeps both changes. <code>Cargo.lock</code> has no order: the second to merge lets <code>cargo</code> write it again.</li>
+    <li><b>Proofs:</b> an After-the-merge line is a command an agent runs and reads (<code>cargo test -p …</code>, <code>gis tree</code>, <code>make soak</code>). What only a person can see goes on a "For the owner" line.</li>
+    <li><b>The CI soak: GHO-56.</b> If a GitHub-hosted macOS runner cannot open the app's window, the lead engineer stops and reports. You choose between a self-hosted Mac and a <code>soak</code> job without the app.</li>
+    <li><b>Links added:</b> GHO-24 waits for GHO-20 (<code>run_action</code>); GHO-23 waits for GHO-24 (<code>set_tree</code>, <code>RunAction</code>); GHO-55 and GHO-16 wait for GHO-12, whose <code>gis action</code> and <code>gis tree</code> their proofs run.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>4 · Proofs an agent may run</h2>
+  <ul>
+    <li><code>make check</code> on every pull request and on <code>main</code>: <code>cargo fmt --check</code>, <code>cargo clippy</code>, <code>cargo test</code>, which includes the <code>docs/actions.md</code> test. From brief 3.</li>
+    <li><code>gis ping</code>, <code>gis tree</code> and <code>gis action &lt;name&gt;</code> against a running <code>gisd</code>: run an action and read the tree back. From briefs 6 and 12.</li>
+    <li><code>cargo test -p gis-ui</code>: a GPUI test without a display that opens a view and reads what it drew. From brief 13.</li>
+    <li><code>make app</code>, then <code>open target/Ghostinshell.app</code>. From brief 14.</li>
+    <li><code>make soak</code> on the pull request and on <code>main</code>, for a change to a session, a terminal view or the tree's views. From <span class="mono">GHO-25</span>; its job <code>soak</code> in GitHub Actions from <span class="mono">GHO-56</span>.</li>
+    <li>View tests against <code>FakeDaemon</code> in <code>cargo test -p gis-ui</code>: keys, scrolling, hotkeys, mouse, palette, sidebar, panes and reopening, each read from what the view drew and what the fake daemon received. From <span class="mono">GHO-17</span> on.</li>
+  </ul>
+</section>
+
+<section class="owner">
+  <h2>5 · What waits for you</h2>
+  <ol>
+    <li><b>Create the GitHub repository <code>ghostinshell</code></b> and push today's files to <code>main</code>. Public or private is your call; a private repository pays for macOS minutes on GitHub Actions. Let the agents push branches and open pull requests. Every other brief waits for this one (brief 1).</li>
+    <li><b>Install Zig 0.17</b> on this Mac, or let an agent install it. It is not installed, and nothing that links libghostty-vt builds without it.</li>
+    <li><b>Install Claude Code and sign in</b> on the Mac where you check the milestone, so <code>claude</code> runs in a terminal tab (brief 2).</li>
+    <li><b>Say yes or no to the first values</b> above: the default keys, Menlo 13, 10 MB of scrollback, <code>xterm-256color</code>, the theme, the bundle id and the budgets.</li>
+    <li><b>The socket is open to every process of your user</b> until milestone 2 adds <code>socket.access</code>. Say if that must come sooner.</li>
+    <li><b>The menu bar</b> generated from the catalog is in no milestone. Say which milestone takes it.</li>
+    <li><b>If GitHub's hosted Mac cannot open the app for the soak</b> (<span class="mono">GHO-56</span> finds out), choose: a self-hosted Mac, which costs a machine and a runner account, or a <code>soak</code> job in CI that measures <code>gisd</code> without the app, with the app's measures run on your Mac.</li>
+    <li><b>Three new first values:</b> 200 ms of quiet output before the sidebar's directory and title refresh, the wheel scrolling the scrollback on the alternate screen, and a 45-minute limit on the CI soak.</li>
+  </ol>
+</section>
+
+<footer>Ghostinshell · milestone 1 names page · 7 December 2026</footer>
+
+</main>
+</body>
+</html>

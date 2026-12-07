@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghostinshell milestone 2: Config, command line and files</title>
+<meta name="claude:search" content="Names page for milestone 2 of Ghostinshell: the config file and themes applied on save, gis with one command per action, gis mcp and gis docs, socket.access, the file tree with editor, Markdown, image and PDF tabs, drag and drop, and diff tabs. Shows the window, how a config save and an agent's split travel, the 27 briefs in build order beside the architecture with every difference, the Done when sentence, every shared name, the proofs an agent may run, and the owner's steps.">
+<style>
+/* Layout idea: one reading column, 44rem of text; diagrams and tables may run to 64rem. Mono for names and headings, sans for prose. */
+:root {
+  --bg: #f5f5fa;
+  --surface: #ffffff;
+  --ink: #1b1b27;
+  --muted: #5c5c73;
+  --line: #d8d8e6;
+  --accent: #4a3ecf;
+  --accent-soft: #eceafc;
+  --warn: #8f5400;
+  --warn-soft: #fcefd3;
+  --good: #1f6b4a;
+  --good-soft: #dff3e8;
+  --display: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #13131b;
+    --surface: #1b1b26;
+    --ink: #e7e7f1;
+    --muted: #a1a1b9;
+    --line: #32324a;
+    --accent: #a99dff;
+    --accent-soft: #25233f;
+    --warn: #f0b95a;
+    --warn-soft: #38290d;
+    --good: #7fd6a8;
+    --good-soft: #12301f;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #13131b;
+  --surface: #1b1b26;
+  --ink: #e7e7f1;
+  --muted: #a1a1b9;
+  --line: #32324a;
+  --accent: #a99dff;
+  --accent-soft: #25233f;
+  --warn: #f0b95a;
+  --warn-soft: #38290d;
+  --good: #7fd6a8;
+  --good-soft: #12301f;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 16px;
+  line-height: 1.6;
+}
+main {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2.75rem;
+}
+section, header { display: flex; flex-direction: column; gap: 0.9rem; }
+h1, h2, h3 { font-family: var(--display); font-weight: 600; margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 2rem; line-height: 1.2; }
+h2 { font-size: 1.2rem; padding-top: 0.25rem; }
+h3 { font-size: 0.95rem; padding-top: 0.5rem; }
+p, ul, ol { margin: 0; max-width: 44rem; }
+ul, ol { padding-left: 1.25rem; display: flex; flex-direction: column; gap: 0.35rem; }
+a { color: var(--accent); text-underline-offset: 0.15em; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+code, .mono { font-family: var(--display); font-size: 0.875em; }
+code { background: var(--accent-soft); padding: 0.08em 0.35em; border-radius: 4px; }
+.lede { font-size: 1.1rem; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; padding: 0; max-width: none; flex-direction: row; }
+.chips li { font-family: var(--display); font-size: 0.8rem; border: 1px solid var(--line); background: var(--surface); padding: 0.2rem 0.6rem; border-radius: 999px; }
+.tag { font-family: var(--display); font-size: 0.72rem; padding: 0.1rem 0.5rem; border-radius: 999px; white-space: nowrap; display: inline-block; }
+.first, .t-open { color: var(--warn); background: var(--warn-soft); }
+.t-same { color: var(--good); background: var(--good-soft); }
+.t-diff { color: var(--accent); background: var(--accent-soft); }
+.t-less { color: var(--muted); background: transparent; border: 1px solid var(--line); }
+.note { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; padding: 0.9rem 1.1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.note p, .note ul { max-width: 46rem; }
+figure { margin: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+.frame { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; }
+.frame svg { display: block; width: 100%; min-width: 640px; height: auto; color: var(--ink); font-family: var(--display); }
+figcaption { color: var(--muted); font-size: 0.9rem; max-width: 44rem; }
+.d-box { fill: none; stroke: currentColor; stroke-width: 1.2; }
+.d-soft { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+.d-quiet { fill: none; stroke: currentColor; stroke-width: 1; opacity: 0.35; }
+.d-dash { fill: none; stroke: currentColor; stroke-width: 1; stroke-dasharray: 5 4; opacity: 0.55; }
+.d-line { stroke: currentColor; stroke-width: 1.2; fill: none; }
+.d-thin { stroke: currentColor; stroke-width: 1; fill: none; opacity: 0.35; }
+.d-text { fill: currentColor; font-size: 12px; }
+.d-small { fill: currentColor; font-size: 11px; opacity: 0.7; }
+.d-accent-text { fill: var(--accent); font-size: 12px; font-weight: 600; }
+.tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font-family: var(--display); font-size: 0.78rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
+td:first-child { font-weight: 500; }
+.diff td:first-child { min-width: 8.5rem; }
+.diff td:nth-child(2), .diff td:nth-child(3) { min-width: 16rem; }
+.diff tr.group td { font-family: var(--display); font-size: 0.78rem; font-weight: 600; color: var(--muted); background: var(--bg); letter-spacing: 0.04em; text-transform: uppercase; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+pre { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; font-family: var(--display); font-size: 0.85rem; line-height: 1.55; }
+pre code { background: none; padding: 0; font-size: 1em; }
+.steps { counter-reset: step; list-style: none; padding: 0; gap: 0.6rem; max-width: none; }
+.steps > li { counter-increment: step; display: grid; grid-template-columns: 2rem 1fr; gap: 0.25rem 0.5rem; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 0.7rem 0.9rem; }
+.steps > li::before { content: counter(step); font-family: var(--display); color: var(--accent); font-weight: 600; }
+.steps b { font-family: var(--display); font-weight: 600; }
+.steps .ms { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.steps .ms ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.3rem; max-width: 52rem; }
+.steps .ms ul b { font-family: inherit; }
+.steps .done { margin: 0; max-width: 52rem; border-top: 1px solid var(--line); padding-top: 0.5rem; color: var(--muted); }
+.steps .done b { color: var(--ink, inherit); }
+.legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; font-size: 0.88rem; color: var(--muted); max-width: none; }
+.owner { border-left: 3px solid var(--warn); padding-left: 1rem; }
+footer { color: var(--muted); font-size: 0.85rem; }
+/* Added for this page: one fill per bullet of the milestone in the build figure. */
+.l-cfg { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; }
+.l-cli { fill: var(--good-soft); stroke: var(--good); stroke-width: 1; }
+.l-file { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1; }
+.l-diff { fill: var(--surface); stroke: currentColor; stroke-width: 1; }
+.l-soak { fill: none; stroke: var(--accent); stroke-width: 1.2; stroke-dasharray: 4 3; }
+.sw { display: inline-block; width: 0.9rem; height: 0.9rem; border-radius: 3px; vertical-align: -0.1rem; margin-right: 0.35rem; border: 1px solid var(--line); }
+.sw.cfg { background: var(--accent-soft); border-color: var(--accent); }
+.sw.cli { background: var(--good-soft); border-color: var(--good); }
+.sw.file { background: var(--warn-soft); border-color: var(--warn); }
+.sw.diff { background: var(--surface); border-color: var(--ink); }
+.sw.soak { background: transparent; border: 1.5px dashed var(--accent); }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Milestone 2: Config, command line and files</h1>
+  <p class="lede">The app reads your config and themes and changes when you save them. Every action becomes a <code>gis</code> command and an MCP tool, so an agent in a pane can drive the app. A file tree on the right opens files as text, Markdown, images and PDFs, and the working tree's diff opens in a tab.</p>
+  <ul class="chips">
+    <li>27 briefs</li>
+    <li>none waits for you</li>
+    <li>GHO-28 to GHO-54</li>
+    <li>rmcp 3.12</li>
+    <li>wry 0.58 for PDF</li>
+    <li>macOS</li>
+  </ul>
+  <p>Written 7 December 2026 from <code>docs/ARCHITECTURE.md</code> version 5 and the names of milestone 1 (<code>docs/milestones/milestone-1.html</code>). Nothing has merged yet; milestone 1's briefs are being written into issues, and this milestone's briefs wait for some of them. A value tagged <span class="tag first">first value</span> is a starting point you have not set.</p>
+</header>
+
+<section>
+  <h2>What you will see</h2>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 300" role="img" aria-label="The milestone 2 window: workspaces on the left; a terminal pane running claude; an editor tab showing main.rs with line numbers next to a README.md tab; a diff tab with a hunk of added and removed lines; and the file tree on the right with folders and files.">
+        <rect class="d-box" x="1" y="1" width="758" height="298" rx="8"/>
+        <line class="d-line" x1="140" y1="1" x2="140" y2="299"/>
+        <text class="d-small" x="12" y="22">WORKSPACES</text>
+        <rect class="d-soft" x="8" y="32" width="124" height="48" rx="6"/>
+        <text class="d-accent-text" x="16" y="51">Workspace 1</text>
+        <text class="d-small" x="16" y="68">~/code/api · main</text>
+        <rect class="d-quiet" x="8" y="88" width="124" height="48" rx="6"/>
+        <text class="d-text" x="16" y="107">Workspace 2</text>
+        <text class="d-small" x="16" y="124">~/notes</text>
+
+        <line class="d-line" x1="370" y1="1" x2="370" y2="299"/>
+        <line class="d-line" x1="370" y1="160" x2="600" y2="160"/>
+        <line class="d-line" x1="600" y1="1" x2="600" y2="299"/>
+
+        <line class="d-thin" x1="140" y1="28" x2="370" y2="28"/>
+        <rect class="d-soft" x="146" y="5" width="62" height="23" rx="4"/>
+        <text class="d-accent-text" x="154" y="21">claude</text>
+        <text class="d-small" x="222" y="21">+</text>
+        <text class="d-text" x="150" y="56">&gt; split this pane and</text>
+        <text class="d-text" x="150" y="72">  open the diff</text>
+        <text class="d-small" x="150" y="94">● ghostinshell · pane_split_right</text>
+        <text class="d-small" x="150" y="112">● ghostinshell · diff_open</text>
+
+        <line class="d-thin" x1="370" y1="28" x2="600" y2="28"/>
+        <rect class="d-soft" x="376" y="5" width="70" height="23" rx="4"/>
+        <text class="d-accent-text" x="384" y="21">main.rs</text>
+        <text class="d-text" x="456" y="21">README.md</text>
+        <text class="d-small" x="550" y="21">+</text>
+        <text class="d-small" x="380" y="52">1</text><text class="d-text" x="400" y="52">fn main() {</text>
+        <text class="d-small" x="380" y="70">2</text><text class="d-text" x="400" y="70">    serve();</text>
+        <text class="d-small" x="380" y="88">3</text><text class="d-text" x="400" y="88">}</text>
+        <text class="d-small" x="380" y="146">cmd+s saves</text>
+
+        <line class="d-thin" x1="370" y1="187" x2="600" y2="187"/>
+        <rect class="d-soft" x="376" y="164" width="72" height="23" rx="4"/>
+        <text class="d-accent-text" x="384" y="180">diff api</text>
+        <text class="d-small" x="462" y="180">+</text>
+        <text class="d-text" x="380" y="208">src/main.rs  @@ -1,3 +1,3</text>
+        <text class="d-small" x="380" y="228">- run();</text>
+        <text class="d-accent-text" x="380" y="246">+ serve();</text>
+        <text class="d-small" x="380" y="286">cmd+k j: next hunk</text>
+
+        <text class="d-small" x="610" y="22">FILES · ~/code/api</text>
+        <text class="d-text" x="612" y="48">▾ src</text>
+        <rect class="d-soft" x="616" y="56" width="132" height="20" rx="4"/>
+        <text class="d-accent-text" x="630" y="71">main.rs</text>
+        <text class="d-text" x="630" y="94">lib.rs</text>
+        <text class="d-text" x="612" y="118">▸ docs</text>
+        <text class="d-text" x="616" y="142">README.md</text>
+        <text class="d-text" x="616" y="166">logo.png</text>
+        <text class="d-text" x="616" y="190">spec.pdf</text>
+        <text class="d-small" x="610" y="286">cmd+alt+b hides it</text>
+      </svg>
+    </div>
+    <figcaption>The file tree shows the focused terminal's directory. Double-click or Return opens a file in the focused pane: <code>.md</code> as Markdown, an image or a PDF as a preview, other text in the editor.</figcaption>
+  </figure>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 190" role="img" aria-label="Two flows. Saving config.toml: the watcher in the app re-themes the window and rebinds keys; the watcher in gisd applies the shell, the scrollback limit and socket.access to what starts next. An agent in a pane: claude starts gis mcp, which sends pane.split-right over the socket with its tab as the caller; gisd checks socket.access and splits the caller's pane.">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <text class="d-small" x="10" y="18">1 · YOU SAVE config.toml</text>
+        <rect class="d-soft" x="10" y="30" width="130" height="40" rx="6"/>
+        <text class="d-accent-text" x="75" y="55" text-anchor="middle">config.toml</text>
+        <line class="d-line" x1="142" y1="42" x2="248" y2="36" marker-end="url(#arr)"/>
+        <line class="d-line" x1="142" y1="58" x2="248" y2="72" marker-end="url(#arr)"/>
+        <rect class="d-soft" x="250" y="18" width="110" height="34" rx="6"/>
+        <text class="d-accent-text" x="305" y="40" text-anchor="middle">app</text>
+        <text class="d-small" x="370" y="40">theme, font, keys: now</text>
+        <rect class="d-soft" x="250" y="58" width="110" height="34" rx="6"/>
+        <text class="d-accent-text" x="305" y="80" text-anchor="middle">gisd</text>
+        <text class="d-small" x="370" y="80">shell, scrollback, socket.access: for what starts next</text>
+        <text class="d-small" x="10" y="90">a bad value keeps the last good config;</text>
+        <text class="d-small" x="10" y="104">the window shows the line and the reason</text>
+
+        <text class="d-small" x="10" y="132">2 · AN AGENT IN A PANE</text>
+        <rect class="d-soft" x="10" y="142" width="110" height="34" rx="6"/>
+        <text class="d-accent-text" x="65" y="164" text-anchor="middle">claude</text>
+        <line class="d-line" x1="122" y1="159" x2="168" y2="159" marker-end="url(#arr)"/>
+        <rect class="d-soft" x="170" y="142" width="110" height="34" rx="6"/>
+        <text class="d-accent-text" x="225" y="164" text-anchor="middle">gis mcp</text>
+        <line class="d-line" x1="282" y1="159" x2="438" y2="159" marker-end="url(#arr)"/>
+        <text class="d-small" x="290" y="150">split-right + caller</text>
+        <rect class="d-soft" x="440" y="142" width="110" height="34" rx="6"/>
+        <text class="d-accent-text" x="495" y="164" text-anchor="middle">gisd</text>
+        <text class="d-small" x="560" y="156">socket.access = panes: ok</text>
+        <text class="d-small" x="560" y="172">splits the caller's pane</text>
+      </svg>
+    </div>
+    <figcaption>The app and the daemon each read the config and watch it. <code>gis</code> and <code>gis mcp</code> send each request with the tab they run in, so an agent's split lands in its own pane.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>1 · The path, in build order</h2>
+  <p class="legend">
+    <span><span class="sw cfg"></span>Config and themes</span>
+    <span><span class="sw cli"></span>Command line, MCP and docs</span>
+    <span><span class="sw file"></span>File tree and file tabs</span>
+    <span><span class="sw diff"></span>Diff tabs</span>
+    <span><span class="sw soak"></span>Memory proof</span>
+  </p>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 284" role="img" aria-label="The 27 briefs in four waves after milestone 1. Each wave can start when the briefs it waits for have merged; briefs in one wave can be built at the same time.">
+        <text class="d-small" x="4" y="30">wave 1</text>
+        <rect class="l-cfg" x="76" y="14" width="128" height="24" rx="5"/><text class="d-text" x="84" y="30">28 Config file</text>
+        <rect class="l-cfg" x="212" y="14" width="128" height="24" rx="5"/><text class="d-text" x="220" y="30">29 Themes, watch</text>
+        <rect class="l-cli" x="348" y="14" width="128" height="24" rx="5"/><text class="d-text" x="356" y="30">34 gis commands</text>
+        <rect class="l-cli" x="484" y="14" width="128" height="24" rx="5"/><text class="d-text" x="492" y="30">35 Caller&#39;s pane</text>
+        <rect class="l-cli" x="620" y="14" width="128" height="24" rx="5"/><text class="d-text" x="628" y="30">36 gis docs</text>
+        <rect class="l-file" x="76" y="48" width="128" height="24" rx="5"/><text class="d-text" x="84" y="64">40 File nodes</text>
+        <rect class="l-file" x="212" y="48" width="128" height="24" rx="5"/><text class="d-text" x="220" y="64">41 File kind</text>
+        <rect class="l-file" x="348" y="48" width="128" height="24" rx="5"/><text class="d-text" x="356" y="64">42 File tabs</text>
+        <rect class="l-diff" x="484" y="48" width="128" height="24" rx="5"/><text class="d-text" x="492" y="64">52 git diff</text>
+
+        <text class="d-small" x="4" y="106">wave 2</text>
+        <rect class="l-cfg" x="76" y="90" width="128" height="24" rx="5"/><text class="d-text" x="84" y="106">30 Keys</text>
+        <rect class="l-cfg" x="212" y="90" width="128" height="24" rx="5"/><text class="d-text" x="220" y="106">33 Daemon config</text>
+        <rect class="l-cli" x="348" y="90" width="128" height="24" rx="5"/><text class="d-text" x="356" y="106">37 gis mcp</text>
+        <rect class="l-cli" x="484" y="90" width="128" height="24" rx="5"/><text class="d-text" x="492" y="106">39 App actions</text>
+        <rect class="l-file" x="620" y="90" width="128" height="24" rx="5"/><text class="d-text" x="628" y="106">43 File tree</text>
+        <rect class="l-file" x="76" y="124" width="128" height="24" rx="5"/><text class="d-text" x="84" y="140">44 Editor</text>
+        <rect class="l-file" x="212" y="124" width="128" height="24" rx="5"/><text class="d-text" x="220" y="140">45 Markdown</text>
+        <rect class="l-file" x="348" y="124" width="128" height="24" rx="5"/><text class="d-text" x="356" y="140">46 Image</text>
+        <rect class="l-file" x="484" y="124" width="128" height="24" rx="5"/><text class="d-text" x="492" y="140">47 PDF</text>
+        <rect class="l-file" x="620" y="124" width="128" height="24" rx="5"/><text class="d-text" x="628" y="140">49 Cmd-click</text>
+        <rect class="l-file" x="76" y="158" width="128" height="24" rx="5"/><text class="d-text" x="84" y="174">50 Move tabs</text>
+        <rect class="l-diff" x="212" y="158" width="128" height="24" rx="5"/><text class="d-text" x="220" y="174">53 Diff tab</text>
+
+        <text class="d-small" x="4" y="216">wave 3</text>
+        <rect class="l-cfg" x="76" y="200" width="128" height="24" rx="5"/><text class="d-text" x="84" y="216">31 Apply on save</text>
+        <rect class="l-cli" x="212" y="200" width="128" height="24" rx="5"/><text class="d-text" x="220" y="216">38 socket.access</text>
+        <rect class="l-file" x="348" y="200" width="128" height="24" rx="5"/><text class="d-text" x="356" y="216">48 Drop files</text>
+        <rect class="l-file" x="484" y="200" width="128" height="24" rx="5"/><text class="d-text" x="492" y="216">51 Drag tabs</text>
+        <rect class="l-soak" x="620" y="200" width="128" height="24" rx="5"/><text class="d-text" x="628" y="216">54 Soak, files</text>
+
+        <text class="d-small" x="4" y="258">wave 4</text>
+        <rect class="l-cfg" x="76" y="242" width="128" height="24" rx="5"/><text class="d-text" x="84" y="258">32 Bad config</text>
+      </svg>
+    </div>
+    <figcaption>The number is the brief's Linear identifier, <span class="mono">GHO-n</span>; the list below is the build order, numbered the same way. Wave 1 waits only for milestone 1. Nine briefs start together.</figcaption>
+  </figure>
+
+  <ol start="28">
+    <li><b>Config file</b>: <code>config.toml</code> loads into <code>Config</code>, a bad value named by line.</li>
+    <li><b>Themes and watcher</b>: theme files load, <code>ghost-light</code> is built in, <code>ConfigWatcher</code> reports a save.</li>
+    <li><b>Keys</b>: <code>[keys]</code> rebinds and unbinds over the catalog's default keys.</li>
+    <li><b>Apply on save</b>: saving re-themes the running app and rebinds its keys.</li>
+    <li><b>Bad config</b>: the last good config stays and the window shows the line and the reason.</li>
+    <li><b>Daemon config</b>: new terminals use <code>shell</code> and <code>scrollback-limit</code>.</li>
+    <li><b>gis commands</b>: one command per action, arguments as flags.</li>
+    <li><b>Caller's pane</b>: a request carries its caller; <code>gis</code> inside a pane acts on that pane; <code>gis</code> is on the shell's <code>PATH</code>.</li>
+    <li><b>gis docs</b>: writes and checks <code>docs/actions.md</code>.</li>
+    <li><b>gis mcp</b>: every action as an MCP tool over stdio.</li>
+    <li><b>socket.access</b>: <code>panes</code>, <code>user</code>, <code>off</code>.</li>
+    <li><b>App actions</b>: <code>gis</code> runs an app-side action in the running app.</li>
+    <li><b>File nodes</b>: <code>FileNode</code> loads children when a folder opens; only open folders are watched.</li>
+    <li><b>File kind and document</b>: <code>FileKind</code>, <code>FileDocument</code>, save, read-only above 5 MB.</li>
+    <li><b>File tabs</b>: the tree gains markdown, file and diff tabs; <code>file.open</code> and <code>diff.open</code> in <code>gisd</code>.</li>
+    <li><b>File tree</b>: the right sidebar; open dispatches <code>file.open</code>; <code>filetree.toggle</code>.</li>
+    <li><b>Editor</b>: line numbers, syntax colours, <code>file.save</code>.</li>
+    <li><b>Markdown</b>: rendered, redrawn when the file changes.</li>
+    <li><b>Image</b>: a preview decoded at the size shown.</li>
+    <li><b>PDF</b>: a WebKit view inside the pane.</li>
+    <li><b>Drop files</b>: from the tree or Finder, on a terminal, a tab bar or a pane's edge.</li>
+    <li><b>Cmd-click</b>: a path in a terminal opens.</li>
+    <li><b>Move tabs</b>: <code>tab.move</code> and <code>workspace.move</code> in <code>gisd</code>.</li>
+    <li><b>Drag tabs</b>: tabs to tab bars and edges, workspaces up and down the sidebar.</li>
+    <li><b>git diff</b>: <code>gis-git</code> lists changed files and splits each diff into hunks.</li>
+    <li><b>Diff tab</b>: the working tree's diff, jumps by file and by hunk.</li>
+    <li><b>Soak, files</b>: <code>make soak</code> opens and closes the new tab kinds within budget.</li>
+  </ol>
+
+  <div class="tablewrap">
+    <table class="diff">
+      <thead><tr><th>Step</th><th>The architecture says</th><th>This milestone does</th><th>Briefs</th></tr></thead>
+      <tbody>
+        <tr><td>Config and themes</td><td>The TOML file, themes, the keymap, apply on save; a bad value keeps the last good config and shows the line and the reason</td><td>The same, in both the app and <code>gisd</code>. Keys under <code>[sidebar]</code>, <code>[browser]</code>, <code>[memory]</code> and <code>[agents]</code> are read and checked but change nothing yet</td><td class="mono">28–33</td></tr>
+        <tr><td>Command line, MCP, docs</td><td><code>gis</code> with one command per action, <code>gis mcp</code>, <code>gis docs</code>, who may connect</td><td>The same, plus a caller on each request, <code>gis</code> on the shell's <code>PATH</code>, and app-side actions forwarded to the app</td><td class="mono">34–39</td></tr>
+        <tr><td>File tree and file tabs</td><td>The right sidebar; <code>file.open</code>; the editor with save; Markdown; image and PDF previews; drag and drop</td><td>The same. Drag and drop is the whole table except URLs and chats: files, tabs and workspaces. Cmd-click on a path</td><td class="mono">40–51</td></tr>
+        <tr><td>Diff tabs</td><td><code>gis-git</code>, the diff view, jumps by file and hunk</td><td>The same, against <code>HEAD</code></td><td class="mono">52, 53</td></tr>
+        <tr><td>Memory</td><td>Rules 10 to 12; the budget for 1,000 tabs of every kind but browser and simulator</td><td><code>make soak</code> adds file, Markdown, image, PDF and diff tabs</td><td class="mono">54</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Every difference from the architecture</h3>
+  <ol>
+    <li><b><code>file.open</code> runs in <code>gisd</code>.</b> The daemon owns the tree but may not use <code>gis-files</code>, so it picks the tab kind from the name alone (<code>.md</code> and <code>.markdown</code> are <code>markdown</code>, anything else <code>file</code>), and the app's file view picks editor, image, PDF or binary notice from <code>gis_files::FileKind</code>.</li>
+    <li><b>A request carries its caller.</b> <code>gis</code> sends the tab it runs in (<code>GIS_TAB_ID</code>), and the daemon fills a missing <code>pane</code>, <code>tab</code> or <code>workspace</code> from it. The architecture says <code>GIS_PANE_ID</code>; a tab can now move to another pane, and its <code>GIS_PANE_ID</code> would go stale.</li>
+    <li><b><code>gis</code> is on every shell's <code>PATH</code>:</b> the folder that holds <code>gis</code> comes first. The architecture is silent, and an agent cannot reach <code>gis mcp</code> otherwise.</li>
+    <li><b><code>socket.access</code> is defined further.</b> The app passes every setting: it is the <code>ghostinshell</code> program beside <code>gisd</code>. <code>panes</code> lets in a process whose parent chain reaches a shell of a terminal tab. <code>off</code> lets in the app only.</li>
+    <li><b><code>GIS_CONFIG</code></b> points the app, <code>gisd</code> and tests at another <code>config.toml</code>; its folder holds <code>themes/</code>. Agents proving an issue run their own daemon with <code>access = "user"</code>, because from brief 38 on a <code>gis</code> outside a pane is refused.</li>
+    <li><b>A second built-in theme, <code>ghost-light</code></b>, so switching themes needs no theme file. A theme file may leave keys out; they keep <code>ghost-dark</code>'s value.</li>
+    <li><b><code>[sidebar]</code> keys change nothing.</b> No milestone applies the sidebar placement or <code>show</code>. <code>[browser]</code>, <code>[memory]</code> and <code>[agents]</code> apply in milestones 3 and 4.</li>
+    <li><b>App-side actions go through the daemon now.</b> The architecture says so for browser actions in milestone 3; <code>gis file save</code>, <code>gis palette open</code> and the diff jumps need it here. With no app attached the action fails with a message that says so.</li>
+    <li><b>New dependencies:</b> <code>image</code> (decodes an image at the size shown, rule 10; GPUI's image element alone decodes at full size) and <code>memmap2</code> (a text file over 5 MB opens from a memory map). Both MIT or Apache-2.0; the brief that adds each adds it to the Libraries table.</li>
+    <li><b>The editor is GPUI Kit's <code>input::Editor</code></b>, with tree-sitter colours and line numbers and no language server.</li>
+    <li><b>The diff compares the working tree with <code>HEAD</code></b>, staged and unstaged together, untracked files as added. No staging or committing.</li>
+    <li><b><code>make soak</code> grows</b> with the new tab kinds (brief 54). The milestone's list does not name it; <code>AGENTS.md</code> asks for it when a tab's view changes.</li>
+    <li><b><code>PROTOCOL_VERSION</code> stays 1</b> though the protocol gains <code>caller</code>, <code>refused</code> and <code>run</code>: nothing has shipped.</li>
+    <li><b>Not in this milestone:</b> the menu bar from the catalog and resizing splits, which no milestone lists (you have been asked which takes them); dropping a URL (milestone 3) and dropping on a chat (milestone 4).</li>
+  </ol>
+</section>
+
+<section>
+  <h2>2 · Done when, and out</h2>
+  <div class="note">
+    <p><b>Done when</b> a person saves <code>config.toml</code> with <code>theme = "ghost-light"</code> and <code>"cmd+t" = "pane.split-right"</code>, and the running app turns light and <code>cmd+t</code> splits; <code>claude</code> in a pane, given <code>gis mcp</code>, splits its own pane; double-clicking <code>README.md</code>, a source file, a PNG and a PDF in the file tree opens each in its own view; and <code>ctrl+cmd+shift+d</code> opens the working tree's diff in a tab.</p>
+    <p><b>Out:</b> the menu bar, resizing splits, applying <code>[sidebar]</code>, browser tabs and URL drops, chat and simulator tabs, a language server in the editor, staging and committing, and <code>gis top</code>.</p>
+  </div>
+</section>
+
+<section>
+  <h2>3 · Names</h2>
+  <p>Every name two briefs share, on top of milestone 1's names, which stay. A writer who needs a name that is missing asks the product owner, who adds it here and on the milestone first.</p>
+
+  <h3>Crates and dependencies</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>In this milestone</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">gis-config</td><td>Loads <code>config.toml</code> and theme files, watches them. Still depends on no crate of ours, so it does not know action names</td></tr>
+        <tr><td class="mono">gis-files</td><td>New: <code>FileNode</code>, <code>FolderWatcher</code>, <code>FileKind</code>, <code>FileDocument</code>, <code>watch_file</code>, <code>shell_quote</code></td></tr>
+        <tr><td class="mono">gis-git</td><td>Grows from <code>branch(dir)</code>: <code>repo_root</code>, <code>changed_files</code>, <code>diff</code></td></tr>
+        <tr><td class="mono">gis</td><td>One command per action, <code>gis docs</code>, <code>gis mcp</code></td></tr>
+        <tr><td>Pinned once in root <span class="mono">Cargo.toml</span></td><td><code>toml = "1.2"</code>, <code>notify = "9"</code>, <code>rmcp = "3.12"</code> (feature for stdio), <code>similar = "3.2"</code>, <code>wry = "0.58"</code>, and new: <code>image</code>, <code>memmap2</code>. Tree-sitter grammars come through <code>gpui-kit</code>'s highlighter</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Types and functions</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">config_dir, load_config</td><td><code>gis_config::config_dir()</code>: <code>~/.config/ghostinshell</code>, or the folder of <code>GIS_CONFIG</code>. <code>load_config(dir) -&gt; Result&lt;Config, ConfigError&gt;</code>: a missing file gives <code>Config::default()</code>; a missing key keeps its default</td></tr>
+        <tr><td class="mono">Config</td><td><code>theme</code>, <code>font_family</code>, <code>font_size</code>, <code>shell</code>, <code>scrollback_limit</code> (bytes), <code>sidebar</code>, <code>browser</code>, <code>socket.access</code>, <code>memory</code>, <code>agents</code>, <code>keys</code>. Every key of the architecture's example is known; any other key is an error</td></tr>
+        <tr><td class="mono">ConfigError</td><td><code>path</code>, <code>line</code>, <code>message</code>; prints <code>config.toml line 7: unknown key "fontsize"</code></td></tr>
+        <tr><td class="mono">parse_size, parse_duration</td><td><code>"10MB"</code> to bytes, units KB, MB, GB as powers of 1,024; <code>"30m"</code> to a duration, units s, m, h</td></tr>
+        <tr><td class="mono">SocketAccess</td><td><code>Panes</code> (default), <code>User</code>, <code>Off</code>; written <code>panes</code>, <code>user</code>, <code>off</code></td></tr>
+        <tr><td class="mono">KeyBinding</td><td><code>key</code>, <code>action</code>, <code>line</code>: one entry of <code>[keys]</code>, in file order</td></tr>
+        <tr><td class="mono">Theme::builtin, Theme::load</td><td><code>builtin(name)</code> for <code>ghost-dark</code> and <code>ghost-light</code>; <code>load(name, dir)</code> reads <code>themes/&lt;name&gt;.toml</code>, whose keys are <code>Theme</code>'s fields in kebab-case, <code>palette</code> an array of 16 <code>#rrggbb</code>; adds <code>diff-added</code> and <code>diff-removed</code></td></tr>
+        <tr><td class="mono">ConfigWatcher</td><td>Watches <code>config.toml</code> and <code>themes/</code>; calls back once per save</td></tr>
+        <tr><td class="mono">Keymap</td><td>Built in the app: the catalog's default keys, then each <code>KeyBinding</code>. A binding replaces the default on the same key; the action <code>none</code> unbinds the key; an unknown action is a <code>ConfigError</code> on its line</td></tr>
+        <tr><td class="mono">ConfigNotice</td><td>The bar at the top of the window that shows a <code>ConfigError</code> until a good save</td></tr>
+        <tr><td class="mono">ArgSpec</td><td>One argument in the catalog. <code>GHO-4</code> gives it <code>name</code>, <code>required</code>, <code>help</code>; brief 34 adds <code>kind</code> (<code>id</code>, <code>text</code>, <code>path</code>, <code>number</code>, <code>edge</code>). <code>gis</code> flags and MCP input schemas come from it</td></tr>
+        <tr><td class="mono">gisd::access</td><td><code>peer_pid</code>, the one function that reads a socket peer's process (macOS <code>LOCAL_PEERPID</code>), and <code>check</code>, which applies <code>SocketAccess</code></td></tr>
+        <tr><td class="mono">TabKind::Markdown, File, Diff</td><td><code>Markdown { path }</code>, <code>File { path }</code>, <code>Diff { dir, path }</code> (<code>path</code> empty for the whole working tree). <code>TabKind::for_path(path)</code> picks <code>Markdown</code> or <code>File</code></td></tr>
+        <tr><td class="mono">Edge</td><td><code>Left</code>, <code>Right</code>, <code>Top</code>, <code>Bottom</code>: splits a pane on that side and puts the tab in the new pane</td></tr>
+        <tr><td class="mono">FileNode, FolderWatcher</td><td><code>path</code>, <code>name</code>, <code>is_dir</code>, <code>children</code> (none until the folder opens). The watcher watches open folders only, one level each</td></tr>
+        <tr><td class="mono">FileKind</td><td><code>FileKind::of(path)</code>: <code>Markdown</code>, <code>Image</code>, <code>Pdf</code>, <code>Text</code> (no zero byte in the first 8 KB), <code>Binary</code></td></tr>
+        <tr><td class="mono">FileDocument</td><td><code>open(path)</code>, <code>text</code>, <code>read_only</code> (over <code>LARGE_FILE_BYTES</code>, from a memory map), <code>save(text)</code> (writes a temporary file, then renames it)</td></tr>
+        <tr><td class="mono">watch_file, shell_quote</td><td><code>watch_file(path, callback)</code> for an open Markdown or editor tab; <code>shell_quote(path)</code> for a path typed into a terminal</td></tr>
+        <tr><td class="mono">repo_root, changed_files, diff</td><td>In <code>gis-git</code>. <code>ChangedFile { path, status }</code>, <code>FileStatus</code> (<code>Modified</code>, <code>Added</code>, <code>Deleted</code>, <code>Renamed</code>, <code>Untracked</code>), <code>FileDiff { path, status, hunks }</code>, <code>Hunk { old_start, old_len, new_start, new_len, lines }</code>, <code>DiffLine { kind, text }</code>, <code>LineKind</code> (<code>Context</code>, <code>Added</code>, <code>Removed</code>)</td></tr>
+        <tr><td class="mono">FileTreeView, EditorView, MarkdownView, ImageView, PdfView, DiffView</td><td>Views in <code>gis-ui</code>. <code>EditorView</code> wraps GPUI Kit's <code>input::Editor</code>; <code>MarkdownView</code> its <code>text::TextView</code>; <code>FileTreeView</code> its <code>tree::Tree</code>; <code>PdfView</code> a <code>wry</code> WebKit child view placed over the pane</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Actions</h3>
+  <p>Ten actions join the 22 of milestone 1, and four gain an argument. The brief that runs an action adds it to <code>CATALOG</code> and <code>docs/actions.md</code>.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Action</th><th>Default key</th><th>Runs in</th><th>Arguments</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">file.open</td><td>none</td><td>gisd</td><td><code>path</code>; <code>pane</code>, default the caller's, else the focused one; <code>edge</code></td></tr>
+        <tr><td class="mono">file.save</td><td class="mono">cmd+s <span class="tag first">first value</span></td><td>app</td><td>none; saves the focused editor tab</td></tr>
+        <tr><td class="mono">filetree.toggle</td><td class="mono">cmd+alt+b</td><td>app</td><td>none</td></tr>
+        <tr><td class="mono">diff.open</td><td class="mono">ctrl+cmd+shift+d</td><td>gisd</td><td><code>path</code>, one file, default the whole working tree; <code>pane</code>. The repository of the focused terminal's directory</td></tr>
+        <tr><td class="mono">diff.next-hunk / diff.previous-hunk</td><td class="mono">cmd+k j / cmd+k k <span class="tag first">first value</span></td><td>app</td><td>none; in the focused diff tab</td></tr>
+        <tr><td class="mono">diff.next-file / diff.previous-file</td><td class="mono">cmd+k l / cmd+k h <span class="tag first">first value</span></td><td>app</td><td>none</td></tr>
+        <tr><td class="mono">tab.move</td><td>none</td><td>gisd</td><td><code>tab</code>, <code>pane</code>, and <code>index</code> or <code>edge</code></td></tr>
+        <tr><td class="mono">workspace.move</td><td>none</td><td>gisd</td><td><code>workspace</code>, <code>index</code></td></tr>
+        <tr><td class="mono">pane.split-right, pane.split-down, pane.zoom, tab.new-terminal</td><td>as in milestone 1</td><td>gisd</td><td>gain <code>pane</code>, default the caller's, else the focused one</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>The socket protocol, added</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">request {id, action, args, caller}</td><td><code>caller</code> is a <code>TabId</code>; <code>Client</code> sets it from <code>GIS_TAB_ID</code> when present. A missing <code>pane</code>, <code>tab</code> or <code>workspace</code> comes from the caller, else the focused or selected one</td></tr>
+        <tr><td class="mono">hello {protocol, client}</td><td><code>client</code> is <code>app</code> or <code>gis</code></td></tr>
+        <tr><td class="mono">refused {reason}</td><td>Daemon to client, then the connection closes. <code>gis</code> prints the reason</td></tr>
+        <tr><td class="mono">run {id, action, args}</td><td>Daemon to the attached app, for an app-side action; the app answers <code>result</code>, which the daemon passes back. No app: <code>result {id, error}</code> saying no app is attached</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Files, commands and the environment</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Name</th><th>What it is</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">~/.config/ghostinshell/config.toml</td><td>The config; <code>themes/&lt;name&gt;.toml</code> beside it</td></tr>
+        <tr><td class="mono">GIS_CONFIG</td><td>Path of another <code>config.toml</code>, for the app, <code>gisd</code> and tests</td></tr>
+        <tr><td class="mono">PATH</td><td>Each shell's starts with the folder that holds <code>gis</code></td></tr>
+        <tr><td class="mono">gis &lt;group&gt; &lt;verb&gt; [--arg value]</td><td><code>pane.split-right</code> is <code>gis pane split-right</code>. Prints the result as JSON. Exit 0 done, 1 the action failed, 2 no daemon or refused <span class="tag first">first value</span>. <code>gis ping</code>, <code>gis tree</code>, <code>gis action</code> stay</td></tr>
+        <tr><td class="mono">gis docs [--check]</td><td>Writes <code>docs/actions.md</code> with <code>gis_core::actions::render_markdown</code>, the same text as the <code>gis-core</code> test; <code>--check</code> exits 1 when the file differs</td></tr>
+        <tr><td class="mono">gis mcp</td><td>MCP server <code>ghostinshell</code> over stdio. Tool <code>pane_split_right</code> for <code>pane.split-right</code>: dots and dashes become underscores; the description is the help text; the input schema comes from <code>ArgSpec</code>. Added to Claude Code with <code>claude mcp add ghostinshell -- gis mcp</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Defaults</h3>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+      <tbody>
+        <tr><td>Themes</td><td><code>ghost-dark</code> and <code>ghost-light</code> built in <span class="tag first">first value</span></td></tr>
+        <tr><td>Apply</td><td>The app applies theme, font and keys at once; <code>gisd</code> applies <code>shell</code> and <code>scrollback-limit</code> to new terminals and <code>socket.access</code> to new connections</td></tr>
+        <tr><td>File tree</td><td>Shown, on the right; rooted at the focused terminal's directory; shows dotfiles but not <code>.git</code>; folders first, then names ignoring case <span class="tag first">first value</span></td></tr>
+        <tr><td>Tab titles</td><td>The file's name; <code>diff &lt;folder&gt;</code> or <code>diff &lt;file&gt;</code> <span class="tag first">first value</span>; a <code>•</code> after the name of an editor with unsaved edits <span class="tag first">first value</span></td></tr>
+        <tr><td>Editor</td><td>Reloads from disk when it has no unsaved edits. The app asks Save, Discard or Cancel before it closes an editor with unsaved edits; <code>gis tab close</code> does not ask <span class="tag first">first value</span>. Read-only above 5 MB (<code>LARGE_FILE_BYTES</code>) <span class="tag first">first value</span></td></tr>
+        <tr><td>Images</td><td>PNG, JPEG, GIF (first frame), WebP, BMP, TIFF; fitted to the tab, never enlarged <span class="tag first">first value</span></td></tr>
+        <tr><td>Binary</td><td>A file tab that says <code>Binary file, &lt;size&gt;</code> <span class="tag first">first value</span></td></tr>
+        <tr><td>Diff</td><td>Working tree against <code>HEAD</code>, untracked files as added, 3 lines of context, reloaded each time its tab is shown <span class="tag first">first value</span></td></tr>
+        <tr><td>Cmd-click</td><td>The run of characters without spaces under the mouse, a trailing <code>:line</code> or <code>:line:col</code> dropped, a relative path from the workspace's directory; opens only when the file exists</td></tr>
+        <tr><td>Drop on a terminal</td><td>Each path through <code>shell_quote</code>, separated by spaces, typed as if pasted</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>4 · Proofs an agent may run</h2>
+  <ul>
+    <li><code>make check</code> on every pull request and on <code>main</code>, as in milestone 1. It still checks <code>docs/actions.md</code> with the <code>gis-core</code> test.</li>
+    <li><code>gis</code> against a daemon of the agent's own: write a <code>config.toml</code> with <code>[socket] access = "user"</code>, start <code>gisd</code> with <code>GIS_SOCKET</code> and <code>GIS_CONFIG</code> pointing into a temporary folder, then run <code>gis &lt;group&gt; &lt;verb&gt;</code> and <code>gis tree</code> with the same two variables. From brief 34.</li>
+    <li><code>gis docs --check</code>. From brief 36.</li>
+    <li><code>gis mcp</code> fed MCP messages on stdin (<code>initialize</code>, <code>tools/list</code>, <code>tools/call</code>), then <code>gis tree</code> shows the change. From brief 37.</li>
+    <li><code>cargo test -p gis-ui</code>: GPUI tests without a display for the file tree, editor, Markdown, image and diff views and the config notice.</li>
+    <li><code>make app</code>, then <code>open target/Ghostinshell.app</code>, for what only the running app shows: applying a save, the PDF view, dragging from Finder.</li>
+    <li><code>make soak</code> for a change to a tab's view or the file tree; with the new tab kinds from brief 54.</li>
+  </ul>
+</section>
+
+<section class="owner">
+  <h2>5 · What waits for you</h2>
+  <ol>
+    <li><b>Nothing blocks the work.</b> No brief needs an account, a key, money or a licence decision; the two new libraries are MIT or Apache-2.0.</li>
+    <li><b>To check "Done when"</b>, run <code>claude mcp add ghostinshell -- gis mcp</code> once in a pane, with Claude Code signed in (<code>GHO-2</code>).</li>
+    <li><b>Say yes or no to the first values</b> above: the diff keys, <code>cmd+s</code>, <code>ghost-light</code>, what the file tree shows, the editor's unsaved-edits rules, the image formats, the <code>gis</code> exit codes.</li>
+    <li><b>With <code>socket.access = "panes"</code></b>, <code>gis</code> from Terminal.app or another terminal is refused. Set <code>user</code> in your config if you want it there.</li>
+    <li><b>The menu bar and resizing splits</b> are in no milestone; you have been asked which takes them. The same holds for the <code>[sidebar]</code> placement keys.</li>
+  </ol>
+</section>
+
+<footer>Ghostinshell · milestone 2 names page · 7 December 2026</footer>
+
+</main>
+</body>
+</html>

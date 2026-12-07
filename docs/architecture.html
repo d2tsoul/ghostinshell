@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghostinshell Architecture</title>
+<meta name="claude:search" content="Architecture of Ghostinshell, a terminal workspace under the MIT licence for macOS now and Linux later, built in Rust with GPUI on libghostty-vt. A Rust daemon owns the shells and agents, and one action catalog generates the menu, hotkeys, command line, MCP tools and docs. A tab holds a terminal, a Chromium browser, Markdown, a file, a diff, an agent chat or an iOS simulator. The page compares the proposed design row by row with how cmux is built according to its public docs, then gives the window layout, decisions, crates, memory rules, build order and libraries. A technical design document with three diagrams and tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one reading column, 44rem of text; diagrams and tables may run to 64rem. Mono for names and headings, sans for prose. */
+:root {
+  --bg: #f5f5fa;
+  --surface: #ffffff;
+  --ink: #1b1b27;
+  --muted: #5c5c73;
+  --line: #d8d8e6;
+  --accent: #4a3ecf;
+  --accent-soft: #eceafc;
+  --warn: #8f5400;
+  --warn-soft: #fcefd3;
+  --good: #1f6b4a;
+  --good-soft: #dff3e8;
+  --display: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #13131b;
+    --surface: #1b1b26;
+    --ink: #e7e7f1;
+    --muted: #a1a1b9;
+    --line: #32324a;
+    --accent: #a99dff;
+    --accent-soft: #25233f;
+    --warn: #f0b95a;
+    --warn-soft: #38290d;
+    --good: #7fd6a8;
+    --good-soft: #12301f;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #13131b;
+  --surface: #1b1b26;
+  --ink: #e7e7f1;
+  --muted: #a1a1b9;
+  --line: #32324a;
+  --accent: #a99dff;
+  --accent-soft: #25233f;
+  --warn: #f0b95a;
+  --warn-soft: #38290d;
+  --good: #7fd6a8;
+  --good-soft: #12301f;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--body);
+  font-size: 16px;
+  line-height: 1.6;
+}
+main {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.25rem 4rem;
+  display: flex;
+  flex-direction: column;
+  gap: 2.75rem;
+}
+section, header { display: flex; flex-direction: column; gap: 0.9rem; }
+h1, h2, h3 { font-family: var(--display); font-weight: 600; margin: 0; text-wrap: balance; letter-spacing: -0.01em; }
+h1 { font-size: 2rem; line-height: 1.2; }
+h2 { font-size: 1.2rem; padding-top: 0.25rem; }
+h3 { font-size: 0.95rem; padding-top: 0.5rem; }
+p, ul, ol { margin: 0; max-width: 44rem; }
+ul, ol { padding-left: 1.25rem; display: flex; flex-direction: column; gap: 0.35rem; }
+a { color: var(--accent); text-underline-offset: 0.15em; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+code, .mono { font-family: var(--display); font-size: 0.875em; }
+code { background: var(--accent-soft); padding: 0.08em 0.35em; border-radius: 4px; }
+.lede { font-size: 1.1rem; color: var(--muted); }
+.chips { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; padding: 0; max-width: none; flex-direction: row; }
+.chips li { font-family: var(--display); font-size: 0.8rem; border: 1px solid var(--line); background: var(--surface); padding: 0.2rem 0.6rem; border-radius: 999px; }
+.tag { font-family: var(--display); font-size: 0.72rem; padding: 0.1rem 0.5rem; border-radius: 999px; white-space: nowrap; display: inline-block; }
+.first, .t-open { color: var(--warn); background: var(--warn-soft); }
+.t-same { color: var(--good); background: var(--good-soft); }
+.t-diff { color: var(--accent); background: var(--accent-soft); }
+.t-less { color: var(--muted); background: transparent; border: 1px solid var(--line); }
+.note { background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 0 10px 10px 0; padding: 0.9rem 1.1rem; display: flex; flex-direction: column; gap: 0.5rem; }
+.note p, .note ul { max-width: 46rem; }
+figure { margin: 0; display: flex; flex-direction: column; gap: 0.6rem; }
+.frame { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; }
+.frame svg { display: block; width: 100%; min-width: 640px; height: auto; color: var(--ink); font-family: var(--display); }
+figcaption { color: var(--muted); font-size: 0.9rem; max-width: 44rem; }
+.d-box { fill: none; stroke: currentColor; stroke-width: 1.2; }
+.d-soft { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+.d-quiet { fill: none; stroke: currentColor; stroke-width: 1; opacity: 0.35; }
+.d-dash { fill: none; stroke: currentColor; stroke-width: 1; stroke-dasharray: 5 4; opacity: 0.55; }
+.d-line { stroke: currentColor; stroke-width: 1.2; fill: none; }
+.d-thin { stroke: currentColor; stroke-width: 1; fill: none; opacity: 0.35; }
+.d-text { fill: currentColor; font-size: 12px; }
+.d-small { fill: currentColor; font-size: 11px; opacity: 0.7; }
+.d-accent-text { fill: var(--accent); font-size: 12px; font-weight: 600; }
+.tablewrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.6rem 0.85rem; border-bottom: 1px solid var(--line); }
+tr:last-child td { border-bottom: 0; }
+th { font-family: var(--display); font-size: 0.78rem; font-weight: 500; color: var(--muted); white-space: nowrap; }
+td:first-child { font-weight: 500; }
+.diff td:first-child { min-width: 8.5rem; }
+.diff td:nth-child(2), .diff td:nth-child(3) { min-width: 16rem; }
+.diff tr.group td { font-family: var(--display); font-size: 0.78rem; font-weight: 600; color: var(--muted); background: var(--bg); letter-spacing: 0.04em; text-transform: uppercase; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+pre { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; overflow-x: auto; font-family: var(--display); font-size: 0.85rem; line-height: 1.55; }
+pre code { background: none; padding: 0; font-size: 1em; }
+.steps { counter-reset: step; list-style: none; padding: 0; gap: 0.6rem; max-width: none; }
+.steps > li { counter-increment: step; display: grid; grid-template-columns: 2rem 1fr; gap: 0.25rem 0.5rem; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 0.7rem 0.9rem; }
+.steps > li::before { content: counter(step); font-family: var(--display); color: var(--accent); font-weight: 600; }
+.steps b { font-family: var(--display); font-weight: 600; }
+.steps .ms { display: flex; flex-direction: column; gap: 0.5rem; min-width: 0; }
+.steps .ms ul { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.3rem; max-width: 52rem; }
+.steps .ms ul b { font-family: inherit; }
+.steps .done { margin: 0; max-width: 52rem; border-top: 1px solid var(--line); padding-top: 0.5rem; color: var(--muted); }
+.steps .done b { color: var(--ink, inherit); }
+.legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; font-size: 0.88rem; color: var(--muted); max-width: none; }
+.owner { border-left: 3px solid var(--warn); padding-left: 1rem; }
+footer { color: var(--muted); font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Ghostinshell architecture</h1>
+  <p class="lede">A terminal workspace for macOS with the features and layout of cmux, written from nothing so it can carry the MIT licence, and built to stay small through long sessions. Linux follows later from the same code.</p>
+  <ul class="chips">
+    <li>MIT</li>
+    <li>macOS now · Linux later</li>
+    <li>Rust · GPUI</li>
+    <li>app + daemon + CLI</li>
+    <li>libghostty-vt 1.0.2</li>
+  </ul>
+  <p>Agents read the same content as <code>docs/ARCHITECTURE.md</code> in the repository. Facts were checked on 7 December 2026. A number tagged <span class="tag first">first value</span> is a starting point you have not set.</p>
+</header>
+
+<section>
+  <h2>What changed in this version</h2>
+  <div class="note">
+    <p><b>The prototype changed on your word.</b> It is done when ordinary shell commands and programs run in it, with no need for Claude Code. It reads the config file at start and looks like your cmux: the Twilight theme, your background image, and see-through blurred sidebars with a tint. Who may connect to the socket is in the prototype too.</p>
+    <p><b>The build order is four milestones.</b> The first ends in a working prototype: terminals in workspaces, panes and tabs that survive the app quitting. The rest of the design is as in version 4:</p>
+    <p><b>A Rust daemon owns the shells and the agents.</b> They keep running when the app quits or crashes, and the app attaches to them again when it opens.</p>
+    <p><b>One catalog of actions generates everything:</b> the menu, hotkeys and command palette, a command line, MCP tools for agents, and the docs.</p>
+    <p><b>The browser is Chromium,</b> with profiles, extensions and DevTools. Agents can drive it: go to a page, click, type, read, take a screenshot. Cookies import from other browsers. WebKit stays as an option.</p>
+    <p><b>Idle agents are ended and resumed,</b> and a task manager shows CPU and memory by window, workspace, pane and process.</p>
+    <p>Unchanged: left tabs are workspaces, a tab bar per pane, seven kinds of tab, file previews from the file tree, macOS first.</p>
+    <p>Everything about cmux on this page comes from its public docs. Its source is GPL and stays closed to this project, so nothing here was read from its code.</p>
+  </div>
+</section>
+
+<section>
+  <h2>The window</h2>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 330" role="img" aria-label="The window: workspaces listed on the left, each showing a title, a directory and a git branch. The middle is split into four panes and each pane has its own tab bar, holding terminals, an agent chat, a file, a diff, a browser and a Markdown file. The file tree is on the right.">
+        <rect class="d-box" x="1" y="1" width="758" height="328" rx="8"/>
+        <line class="d-line" x1="150" y1="1" x2="150" y2="329"/>
+        <line class="d-line" x1="610" y1="1" x2="610" y2="329"/>
+        <text class="d-small" x="14" y="22">WORKSPACES</text>
+        <rect class="d-soft" x="10" y="32" width="130" height="48" rx="6"/>
+        <text class="d-accent-text" x="20" y="51">api</text>
+        <text class="d-small" x="20" y="68">~/code/api · main</text>
+        <rect class="d-quiet" x="10" y="88" width="130" height="48" rx="6"/>
+        <text class="d-text" x="20" y="107">web</text>
+        <text class="d-small" x="20" y="124">~/code/web · fix-nav</text>
+        <rect class="d-quiet" x="10" y="144" width="130" height="48" rx="6"/>
+        <text class="d-text" x="20" y="163">notes</text>
+        <text class="d-small" x="20" y="180">~/notes</text>
+        <text class="d-small" x="14" y="316">left tabs</text>
+
+        <line class="d-line" x1="380" y1="1" x2="380" y2="329"/>
+        <line class="d-line" x1="150" y1="200" x2="380" y2="200"/>
+        <line class="d-line" x1="380" y1="150" x2="610" y2="150"/>
+
+        <line class="d-thin" x1="150" y1="28" x2="380" y2="28"/>
+        <rect class="d-soft" x="156" y="5" width="52" height="23" rx="4"/>
+        <text class="d-accent-text" x="168" y="21">zsh</text>
+        <text class="d-text" x="222" y="21">zsh</text>
+        <text class="d-small" x="262" y="21">+</text>
+        <text class="d-text" x="162" y="56">~/code/api % make check</text>
+        <text class="d-text" x="162" y="74">ok  gis-term   0.41s</text>
+        <text class="d-text" x="162" y="92">ok  gis-core   0.08s</text>
+
+        <line class="d-thin" x1="150" y1="227" x2="380" y2="227"/>
+        <rect class="d-soft" x="156" y="204" width="74" height="23" rx="4"/>
+        <text class="d-accent-text" x="166" y="220">main.rs</text>
+        <text class="d-text" x="244" y="220">diff</text>
+        <text class="d-small" x="286" y="220">+</text>
+        <text class="d-small" x="162" y="252">fn main() {</text>
+        <text class="d-small" x="162" y="268">    ghostinshell::run();</text>
+        <text class="d-small" x="162" y="284">}</text>
+
+        <line class="d-thin" x1="380" y1="28" x2="610" y2="28"/>
+        <rect class="d-soft" x="386" y="5" width="52" height="23" rx="4"/>
+        <text class="d-accent-text" x="398" y="21">zsh</text>
+        <text class="d-text" x="452" y="21">claude</text>
+        <text class="d-small" x="508" y="21">+</text>
+        <text class="d-text" x="392" y="56">~/code/api % make soak</text>
+
+        <line class="d-thin" x1="380" y1="177" x2="610" y2="177"/>
+        <rect class="d-soft" x="386" y="154" width="104" height="23" rx="4"/>
+        <text class="d-accent-text" x="394" y="170">localhost:3000</text>
+        <text class="d-text" x="502" y="170">README.md</text>
+        <text class="d-small" x="588" y="170">+</text>
+        <rect class="d-quiet" x="392" y="188" width="206" height="22" rx="11"/>
+        <text class="d-small" x="404" y="203">localhost:3000</text>
+        <text class="d-small" x="392" y="236">browser</text>
+
+        <text class="d-small" x="622" y="22">~/code/api</text>
+        <text class="d-text" x="622" y="50">▾ crates</text>
+        <text class="d-text" x="636" y="70">▸ gis-term</text>
+        <text class="d-text" x="636" y="90">▸ gis-core</text>
+        <text class="d-text" x="636" y="110">▸ gis-ui</text>
+        <text class="d-text" x="622" y="130">Cargo.toml</text>
+        <text class="d-text" x="622" y="150">Makefile</text>
+        <text class="d-small" x="622" y="316">file tree</text>
+      </svg>
+    </div>
+    <figcaption>A workspace holds a tree of split panes, and each pane has its own tabs. Here four panes hold two shells, an agent chat, a file with its diff, a browser and a Markdown file. The file tree follows the working directory of the focused terminal.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>What a tab holds</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Kind</th><th>Shows</th><th>Built from</th><th>Lives in</th></tr></thead>
+      <tbody>
+        <tr><td>Terminal</td><td>A shell, zsh by default</td><td>libghostty-vt, painted by a GPUI element</td><td>The daemon</td></tr>
+        <tr><td>Browser</td><td>A web page with an address bar, profiles, extensions and DevTools</td><td>Chromium through CEF, or WebKit by config</td><td>The app</td></tr>
+        <tr><td>Markdown</td><td>A Markdown file, rendered, redrawn when the file changes</td><td>GPUI Kit's Markdown renderer</td><td>The app</td></tr>
+        <tr><td>File</td><td>Text and code in an editor with save, syntax colours and line numbers; an image; a PDF</td><td>GPUI Kit's code view, GPUI's image element; a PDF opens in a WebKit view</td><td>The app</td></tr>
+        <tr><td>Diff</td><td>The working tree's changes, or one file's, against git, with jumps by file and by hunk</td><td>The <code>git</code> command and a diff library</td><td>The app</td></tr>
+        <tr><td>Chat</td><td>A coding agent's conversation: messages, tool calls, diffs, permission prompts</td><td>A client of the Agent Client Protocol</td><td>The daemon</td></tr>
+        <tr><td>iOS simulator</td><td>The screen of a booted simulator, with touch and keys</td><td>A helper process beside the app. Needs Xcode. <span class="tag t-open">open</span></td><td>The app</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>An agent runs in either of two kinds of tab. In a terminal tab it is the program you already use, such as <code>claude</code>, with its own screen. In a chat tab the app draws the conversation itself, which needs the adapter described under what waits for you.</p>
+  <p>One action, <code>file.open</code>, picks the kind from the file: a <code>.md</code> file opens the Markdown viewer, an image or a PDF opens a preview, any other text opens the editor. A double-click in the file tree, a Cmd-click on a path in a terminal and a file dropped on a pane all run that one action.</p>
+</section>
+
+<section>
+  <h2>How cmux is built</h2>
+  <p>cmux today is a Swift and AppKit app for macOS on the full libghostty, which draws the terminal itself. Its docs name a hierarchy of five levels: window, workspace (the sidebar entry), pane (a split region), surface (a tab inside a pane) and panel (the terminal or browser inside the surface).</p>
+  <p>Its nightly build, cmux-next, is a rewrite in three layers, and it is the one Ghostinshell now follows in shape.</p>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 286" role="img" aria-label="cmux-next and Ghostinshell both put a socket between an app and a Rust daemon that owns the tree and every shell. In cmux-next the app is Swift with React pages; in Ghostinshell the app is Rust with GPUI, and a command line and MCP tools speak to the same socket.">
+        <defs>
+          <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <text class="d-small" x="20" y="20">CMUX-NEXT (NIGHTLY)</text>
+        <rect class="d-box" x="20" y="32" width="270" height="46" rx="6"/>
+        <text class="d-text" x="155" y="52" text-anchor="middle">Swift app</text>
+        <text class="d-small" x="155" y="68" text-anchor="middle">windows, panes, tabs · libghostty draws</text>
+        <rect class="d-box" x="470" y="32" width="270" height="46" rx="6"/>
+        <text class="d-text" x="605" y="52" text-anchor="middle">Rust daemons</text>
+        <text class="d-small" x="605" y="68" text-anchor="middle">one for the tree and shells · one for agents</text>
+        <line class="d-line" x1="292" y1="55" x2="468" y2="55" marker-start="url(#arrow2)" marker-end="url(#arrow2)"/>
+        <text class="d-small" x="380" y="47" text-anchor="middle">socket protocol</text>
+        <rect class="d-quiet" x="20" y="90" width="130" height="30" rx="6"/>
+        <text class="d-small" x="85" y="109" text-anchor="middle">React pages</text>
+        <rect class="d-quiet" x="160" y="90" width="130" height="30" rx="6"/>
+        <text class="d-small" x="225" y="109" text-anchor="middle">CLI · remote clients</text>
+        <path class="d-line" d="M290 105 L330 105 L330 66" opacity="0.5"/>
+        <text class="d-small" x="605" y="98" text-anchor="middle">shells survive quit, update, crash</text>
+
+        <line class="d-thin" x1="20" y1="140" x2="740" y2="140"/>
+
+        <text class="d-small" x="20" y="164">GHOSTINSHELL</text>
+        <rect class="d-soft" x="20" y="176" width="270" height="46" rx="6"/>
+        <text class="d-accent-text" x="155" y="196" text-anchor="middle">ghostinshell, the app</text>
+        <text class="d-small" x="155" y="212" text-anchor="middle">GPUI views · paints cells · web views</text>
+        <rect class="d-soft" x="470" y="176" width="270" height="46" rx="6"/>
+        <text class="d-accent-text" x="605" y="196" text-anchor="middle">gisd, the daemon</text>
+        <text class="d-small" x="605" y="212" text-anchor="middle">the tree · owns every shell and agent</text>
+        <line class="d-line" x1="292" y1="199" x2="468" y2="199" marker-start="url(#arrow2)" marker-end="url(#arrow2)"/>
+        <text class="d-small" x="380" y="191" text-anchor="middle">socket protocol</text>
+        <rect class="d-quiet" x="20" y="234" width="130" height="30" rx="6"/>
+        <text class="d-small" x="85" y="253" text-anchor="middle">gis · command line</text>
+        <rect class="d-quiet" x="160" y="234" width="130" height="30" rx="6"/>
+        <text class="d-small" x="225" y="253" text-anchor="middle">gis mcp · MCP tools</text>
+        <path class="d-line" d="M290 249 L330 249 L330 210" opacity="0.5"/>
+        <text class="d-small" x="605" y="242" text-anchor="middle">shells and agents survive quit and crash</text>
+      </svg>
+    </div>
+    <figcaption>Both put a socket between the app and a Rust daemon that owns the shells, so a shell outlives the app. The differences are on the left: cmux's app is Swift and draws with libghostty, Ghostinshell's is Rust and paints through GPUI. cmux-next runs two daemons where Ghostinshell runs one.</figcaption>
+  </figure>
+  <ul>
+    <li><b>The app</b> is Swift, one module per feature, and draws terminals with libghostty from a Ghostty fork.</li>
+    <li><b>The core</b> is Rust and runs as a daemon. It keeps the tree of workspaces, panes, tabs, terminals and browsers and owns every shell. The app, the CLI and remote clients all speak one socket protocol to it. A second daemon keeps agents alive.</li>
+    <li><b>Pages</b> such as chat, diffs, Markdown and settings are React in web views.</li>
+    <li><b>Every action</b> is declared once in a Rust catalog. The command palette, the menus, the CLI, the MCP tools and the docs are generated from it.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Proposed against cmux</h2>
+  <p class="legend">
+    <span><span class="tag t-same">same</span> built the way cmux does it</span>
+    <span><span class="tag t-less">smaller</span> cmux has more; left for later</span>
+    <span><span class="tag t-diff">different</span> a choice made on purpose</span>
+    <span><span class="tag t-open">open</span> not settled</span>
+  </p>
+  <div class="tablewrap">
+    <table class="diff">
+      <thead><tr><th>Area</th><th>cmux, from its docs</th><th>Ghostinshell, proposed</th><th>Verdict</th></tr></thead>
+      <tbody>
+        <tr class="group"><td colspan="4">Structure</td></tr>
+        <tr><td>Left tabs</td><td>A workspace: a sidebar entry that holds split panes. It is not a folder. Its row shows title, git branch, working directory, pull request, listening ports, the latest notification, progress, status pills and an unread badge.</td><td>A workspace, the same thing. Its row shows title, working directory and git branch.</td><td><span class="tag t-same">same</span> <span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Horizontal tabs</td><td>Inside each pane. Every pane has its own tab bar.</td><td>A tab bar per pane.</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Hierarchy</td><td>Window, workspace, pane, surface, panel</td><td>Window, workspace, pane, tab</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>What a tab holds</td><td>Terminal or browser. Also a Markdown viewer, a file preview and editor, a diff viewer, an agent chat and an iOS simulator.</td><td>The same seven kinds</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Organising the sidebar</td><td>Drag to reorder, pinning, and workspace groups that collapse and carry a name, colour and icon</td><td>Drag to reorder</td><td><span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Layout tools</td><td>Split right and down, resize by keys, zoom a pane, equalize, auto layout, a freeform canvas. The nightly adds screens, scrolling columns and rows, docked columns, templates and tab groups.</td><td>Split right and down, resize, zoom, equalize</td><td><span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Right sidebar</td><td>Five modes: files, find, sessions, feed and dock. Files previews images, video, PDF and Markdown, and a double-click opens the built-in preview. Dock runs commands and pages listed in a project file.</td><td>The file tree. Opening a file previews it in a tab: text and code, images, PDF and Markdown. No video, and no other modes.</td><td><span class="tag t-same">same</span> <span class="tag t-less">smaller</span></td></tr>
+
+        <tr class="group"><td colspan="4">Engine and platform</td></tr>
+        <tr><td>Platform</td><td>macOS only</td><td>macOS now. Linux later from the same code.</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Language and UI</td><td>Swift and AppKit. The nightly: a Swift app, a Rust core and React pages in web views for chat, diffs and Markdown.</td><td>Rust throughout: a GPUI app, a daemon and a command line. Chat, diffs and Markdown are GPUI views.</td><td><span class="tag t-diff">different</span></td></tr>
+        <tr><td>Terminal engine</td><td>The full libghostty from a Ghostty fork, which draws the terminal itself</td><td>libghostty-vt 1.0.2, the parser and screen state only. The app paints the cells through GPUI.</td><td><span class="tag t-diff">different</span></td></tr>
+        <tr><td>Who owns shells and agents</td><td>Today the app. In the nightly two Rust daemons, one for shells and one for agents, so both survive quitting, updating and crashing.</td><td>One Rust daemon, <code>gisd</code>, for both. They survive the app quitting and crashing. Surviving an update of the daemon itself is not settled.</td><td><span class="tag t-same">same</span> <span class="tag t-open">open</span></td></tr>
+        <tr><td>Actions</td><td>In the nightly, one Rust catalog that generates the palette, menus, CLI, MCP tools and docs</td><td>One Rust catalog that generates the menu, hotkeys, palette, the <code>gis</code> commands, the MCP tools and the docs</td><td><span class="tag t-same">same</span></td></tr>
+
+        <tr class="group"><td colspan="4">Config and hotkeys</td></tr>
+        <tr><td>Terminal settings</td><td>Read from Ghostty's own config file: font, theme, scrollback limit</td><td>In Ghostinshell's own <code>config.toml</code></td><td><span class="tag t-diff">different</span></td></tr>
+        <tr><td>App settings</td><td><code>cmux.json</code>, JSON with comments and a published schema, plus a project file for commands and hooks</td><td>The same <code>config.toml</code>. No project file.</td><td><span class="tag t-diff">different</span> <span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Applying a change</td><td>A reload shortcut or a reload command</td><td>Applied when the file is saved</td><td><span class="tag t-diff">different</span></td></tr>
+        <tr><td>A bad config</td><td>Falls back to the next valid config and shows an error row in the palette</td><td>Keeps the last good config and shows the line and the reason</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Hotkeys</td><td>Every shortcut can be rebound, two-step chords, and conditions for when a key applies</td><td>Every action can be bound, two-step chords</td><td><span class="tag t-same">same</span> <span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Themes</td><td>Ghostty themes for the terminal, sidebar colours in <code>cmux.json</code></td><td>One theme file covers the terminal and the app</td><td><span class="tag t-diff">different</span></td></tr>
+
+        <tr class="group"><td colspan="4">Browser</td></tr>
+        <tr><td>Engine</td><td>Today an embedded WebKit view. The nightly defaults to Chromium with extensions, DevTools and profiles, with WebKit as an option.</td><td>Chromium through CEF by default, with extensions, DevTools and profiles. WebKit as an option. Hosting Chromium in a GPUI window is not proven.</td><td><span class="tag t-same">same</span> <span class="tag t-open">open</span></td></tr>
+        <tr><td>Automation</td><td>Agents drive the browser: navigate, click, type, read the page, screenshot. Cookies import from other browsers.</td><td>The same, as <code>browser</code> actions over the DevTools protocol, reachable from the command line and as MCP tools. Cookie import.</td><td><span class="tag t-same">same</span></td></tr>
+
+        <tr class="group"><td colspan="4">Memory</td></tr>
+        <tr><td>Hidden browser tabs</td><td>A hidden Chromium tab stops running. Page memory is released by a budget or by a timer and restored when the tab is shown.</td><td>A hidden Chromium tab stops running. Pages are released by a budget and restored when shown.</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Off-screen terminals</td><td>Releases the terminal's GPU renderer memory while it is off-screen and idle</td><td>Drops the terminal's render state. GPUI holds the only glyph atlas.</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Idle workspaces</td><td>In the nightly they hibernate: pages and chats unload, terminals keep running</td><td>After 30 minutes pages, files and diffs unload and simulator streams stop. Terminals and agents keep running.</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Idle agents</td><td>Ends idle Claude Code and Codex sessions, sooner under memory pressure; opening the tab resumes them</td><td>The same, for any agent that says it can resume a session</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Seeing usage</td><td>A task manager by window, workspace, pane and process, in the app and as a command</td><td>The same: a task manager in the app and <code>gis top</code>. A soak test with fixed budgets as well.</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Stated budgets</td><td>None in the docs read for this page</td><td>Four, listed below</td><td><span class="tag t-diff">different</span></td></tr>
+
+        <tr class="group"><td colspan="4">Agents, diffs and the simulator</td></tr>
+        <tr><td>Agent chat</td><td>Today a web page from a local chat server, opened in a browser tab. In the nightly a chat tab whose agent lives in a daemon; a conversation can be forked into a new pane, and agents run in teams and start subagents.</td><td>A chat tab whose agent lives in the daemon and speaks the Agent Client Protocol: Claude Code, Codex or another. One agent per tab. No forks, teams or subagent views.</td><td><span class="tag t-same">same</span> <span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Diff viewer</td><td>A diff tab with keys to jump by file and by hunk and a file search</td><td>A diff tab with jumps by file and by hunk</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>iOS simulator</td><td>Its docs name a simulator tab. The pages read for this comparison do not say how it is built.</td><td>A helper process streams the simulator's screen and sends touches</td><td><span class="tag t-open">open</span></td></tr>
+
+        <tr class="group"><td colspan="4">Automation</td></tr>
+        <tr><td>CLI and socket</td><td>Every command through a CLI and a Unix socket, with a setting for who may connect. The nightly adds an MCP server.</td><td>The same: <code>gis</code>, a Unix socket, MCP tools, and a setting for who may connect</td><td><span class="tag t-same">same</span></td></tr>
+        <tr><td>Notifications</td><td>Rings on panes, unread badges, a panel, a key that jumps to the latest unread, hooks</td><td>None</td><td><span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Coming back after a restart</td><td>Layout, working directories, scrollback where it can, browser address and history. Resumes agents by their session id. Reopens closed tabs.</td><td>While the daemon runs, nothing is lost. After the machine restarts: layout, working directories, browser addresses and chat transcripts.</td><td><span class="tag t-same">same</span> <span class="tag t-less">smaller</span></td></tr>
+        <tr><td>Other machines</td><td>Workspaces over ssh, remote tmux, cloud machines, an iOS app</td><td>None</td><td><span class="tag t-less">smaller</span></td></tr>
+
+        <tr class="group"><td colspan="4">Licence</td></tr>
+        <tr><td>Licence</td><td>GPL-3.0-or-later, with its server code under the Business Source License</td><td>MIT</td><td><span class="tag t-diff">different</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>The rows marked smaller are the list for after the four milestones.</p>
+</section>
+
+<section>
+  <h2>Decisions</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Question</th><th>Choice</th><th>Reason</th></tr></thead>
+      <tbody>
+        <tr><td>Language</td><td>Rust, one Cargo workspace</td><td>Linux can be added later without a rewrite.</td></tr>
+        <tr><td>UI</td><td>GPUI, through the GPUI Kit</td><td>It draws on the GPU, and the kit brings nested splits, draggable tabs, a tree, long lists, a code view, a Markdown renderer and themes.</td></tr>
+        <tr><td>Terminal core</td><td>libghostty-vt 1.0.2</td><td>MIT, a stable interface, the same core on every system.</td></tr>
+        <tr><td>Drawing the terminal</td><td>A GPUI element that paints cells from the library's render state</td><td>GPUI already owns the GPU and the glyph cache, so the project writes no renderer of its own.</td></tr>
+        <tr><td>Who owns shells and agents</td><td>A Rust daemon, <code>gisd</code>, reached over one socket</td><td>Your order. Shells, scrollback and agents survive the app.</td></tr>
+        <tr><td>Actions</td><td>One catalog that generates the menu, hotkeys, palette, command line, MCP tools and docs</td><td>Your order. A feature is reachable everywhere the day it exists.</td></tr>
+        <tr><td>Browser engine</td><td>Chromium through CEF, with profiles, extensions and DevTools. WebKit by config and for PDF.</td><td>Your order. WebKit stays because it costs no memory until used.</td></tr>
+        <tr><td>Browser automation</td><td>Actions over the DevTools protocol, and cookie import</td><td>Your order. Agents use the same commands and MCP tools as for everything else.</td></tr>
+        <tr><td>Agent chat</td><td>The Agent Client Protocol, with the agent as a child of the daemon</td><td>One client serves every agent that speaks it. Claude Code and Codex do through adapters.</td></tr>
+        <tr><td>iOS simulator</td><td>A helper process beside the app</td><td>The Simulator has no public interface for live touch, so the fragile part stays outside the app.</td></tr>
+        <tr><td>Seeing usage</td><td>A task manager in the app and <code>gis top</code></td><td>Your order.</td></tr>
+        <tr><td>Config</td><td>One TOML file and theme files, applied on save</td><td>Themes and hotkeys change while the app runs.</td></tr>
+        <tr><td>Platforms</td><td>macOS 14+ now <span class="tag first">first value</span>. Linux later.</td><td>Your order.</td></tr>
+        <tr><td>Licence</td><td>MIT, with permissive dependencies only. Chromium ships with its own notices.</td><td>Anyone may reuse the code, in open or closed products.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>The daemon and the socket</h2>
+  <ul>
+    <li><b>Three programs.</b> <code>ghostinshell</code> is the app, <code>gisd</code> the daemon, <code>gis</code> the command line. The app starts the daemon when it is not running.</li>
+    <li><b>One socket.</b> A client sends an action and gets a result, and a client that subscribes gets every event. The app is one client and <code>gis</code> another.</li>
+    <li><b>Who may connect</b> is a setting: only processes started inside a pane (the default), any process of yours, or nobody. It matters because a client can read every terminal and drive a signed-in browser.</li>
+    <li><b>Inside a pane,</b> <code>gis</code> targets that pane by default, because each shell and agent starts with the ids of its workspace, pane and tab.</li>
+    <li><b>Browser actions</b> pass through the daemon to the app, because the web views live in the app.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>How bytes move</h2>
+  <figure>
+    <div class="frame">
+      <svg viewBox="0 0 760 250" role="img" aria-label="A key press goes from the terminal element through the key encoder, across the socket, to the PTY and the shell in the daemon. The shell's output goes into the daemon's terminal, which holds the screen and all scrollback, and across the socket into a mirror terminal in the app that holds only the visible screen. The app paints from the mirror.">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0 0 L10 5 L0 10 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <line class="d-dash" x1="457" y1="14" x2="457" y2="222"/>
+        <text class="d-small" x="457" y="240" text-anchor="middle">socket</text>
+        <text class="d-small" x="10" y="240">the app</text>
+        <text class="d-small" x="750" y="240" text-anchor="end">gisd, the daemon</text>
+
+        <rect class="d-box" x="10" y="40" width="120" height="44" rx="6"/>
+        <text class="d-text" x="70" y="67" text-anchor="middle">Keyboard</text>
+        <rect class="d-box" x="165" y="40" width="120" height="44" rx="6"/>
+        <text class="d-text" x="225" y="67" text-anchor="middle">TerminalElement</text>
+        <rect class="d-soft" x="320" y="40" width="120" height="44" rx="6"/>
+        <text class="d-accent-text" x="380" y="67" text-anchor="middle">Key encoder</text>
+        <rect class="d-box" x="475" y="40" width="120" height="44" rx="6"/>
+        <text class="d-text" x="535" y="67" text-anchor="middle">PTY</text>
+        <rect class="d-box" x="630" y="40" width="120" height="44" rx="6"/>
+        <text class="d-text" x="690" y="67" text-anchor="middle">zsh</text>
+
+        <line class="d-line" x1="130" y1="62" x2="163" y2="62" marker-end="url(#arrow)"/>
+        <line class="d-line" x1="285" y1="62" x2="318" y2="62" marker-end="url(#arrow)"/>
+        <line class="d-line" x1="440" y1="62" x2="473" y2="62" marker-end="url(#arrow)"/>
+        <line class="d-line" x1="597" y1="62" x2="628" y2="62" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+        <text class="d-small" x="147" y="34" text-anchor="middle">event</text>
+        <text class="d-small" x="302" y="34" text-anchor="middle">key</text>
+        <text class="d-small" x="690" y="34" text-anchor="middle">bytes both ways</text>
+
+        <line class="d-line" x1="535" y1="84" x2="535" y2="138" marker-end="url(#arrow)"/>
+        <text class="d-small" x="543" y="115">output</text>
+
+        <rect class="d-soft" x="475" y="140" width="120" height="44" rx="6"/>
+        <text class="d-accent-text" x="535" y="167" text-anchor="middle">Terminal</text>
+        <rect class="d-soft" x="320" y="140" width="120" height="44" rx="6"/>
+        <text class="d-accent-text" x="380" y="167" text-anchor="middle">Mirror terminal</text>
+        <rect class="d-box" x="165" y="140" width="120" height="44" rx="6"/>
+        <text class="d-text" x="225" y="167" text-anchor="middle">TerminalElement</text>
+        <rect class="d-box" x="10" y="140" width="120" height="44" rx="6"/>
+        <text class="d-text" x="70" y="167" text-anchor="middle">Screen</text>
+
+        <line class="d-line" x1="475" y1="162" x2="442" y2="162" marker-end="url(#arrow)"/>
+        <line class="d-line" x1="320" y1="162" x2="287" y2="162" marker-end="url(#arrow)"/>
+        <line class="d-line" x1="165" y1="162" x2="132" y2="162" marker-end="url(#arrow)"/>
+        <text class="d-small" x="380" y="204" text-anchor="middle">visible screen only</text>
+        <text class="d-small" x="535" y="204" text-anchor="middle">screen + all scrollback</text>
+        <text class="d-small" x="147" y="134" text-anchor="middle">GPUI</text>
+      </svg>
+    </div>
+    <figcaption>The tinted boxes are libghostty-vt. The daemon's terminal holds the screen and all the scrollback, so a shell and its history survive the app. The app keeps a mirror of the visible screen only, fed by the same bytes, and paints from it. Scrolling back asks the daemon for rows.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>Crates</h2>
+  <p>Each crate depends only on what its row lists.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Crate</th><th>Holds</th><th>May depend on</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">gis-core</td><td>The tree of windows, workspaces, panes and tabs as plain data; the action catalog; saving and loading the layout</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-proto</td><td>The socket protocol and the client connection</td><td class="mono">gis-core</td></tr>
+        <tr><td class="mono">gis-term</td><td>Terminal, PTY, Session, key and mouse encoding</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-config</td><td>Config, themes, keymap, TOML loader, file watcher</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-files</td><td>File nodes that load when a folder opens, the folder watcher, the file document, the kind of a file</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-git</td><td>The branch of a directory, the list of changed files, a diff as files and hunks</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-agent</td><td>Starts an agent, speaks the Agent Client Protocol, keeps the transcript, ends an idle agent and resumes it</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-usage</td><td>CPU and memory of a process tree</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-browser</td><td>A browser tab on Chromium or WebKit, profiles, extensions, DevTools, the automation commands, cookie import, freezing and unloading</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gis-sim</td><td>The list of simulators, the helper process, frames in, touches and keys out</td><td>nothing of ours</td></tr>
+        <tr><td class="mono">gisd</td><td>The daemon: the live tree, sessions, agents, the socket, who may connect</td><td class="mono">gis-core, gis-proto, gis-term, gis-config, gis-git, gis-agent, gis-usage</td></tr>
+        <tr><td class="mono">gis-ui</td><td>GPUI views: workspace sidebar, panes and tab bars, one view per kind of tab, file tree, command palette, task manager, drag and drop</td><td>every library crate above but <span class="mono">gis-agent</span></td></tr>
+        <tr><td class="mono">ghostinshell</td><td>The app: entry point, menu, wiring, starting the daemon</td><td class="mono">gis-ui</td></tr>
+        <tr><td class="mono">gis</td><td>The command line: one command per action, <span class="mono">gis mcp</span>, <span class="mono">gis top</span>, <span class="mono">gis docs</span></td><td class="mono">gis-core, gis-proto</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>Actions, the command line and MCP</h2>
+  <p>Every command a person or an agent can give is declared once in the action catalog, with a stable name, its arguments, a default key and help text. Everything below is generated from it, so anything the app can do can be bound to a key, typed in a shell, or called by an agent.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Surface</th><th>The action <span class="mono">pane.split-right</span> there</th></tr></thead>
+      <tbody>
+        <tr><td>Menu, hotkeys, command palette, drag and drop</td><td>The action, in the app</td></tr>
+        <tr><td>Command line</td><td class="mono">gis pane split-right</td></tr>
+        <tr><td>MCP tool, served by <span class="mono">gis mcp</span></td><td class="mono">pane_split_right</td></tr>
+        <tr><td>Docs</td><td>An entry in <span class="mono">docs/actions.md</span>, and the check fails when that file is stale</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>The browser</h2>
+  <ul>
+    <li><b>Engine.</b> A browser tab runs Chromium unless the config says WebKit. Chromium starts with the first Chromium tab and stops after the last one closes.</li>
+    <li><b>Profiles.</b> A profile is one directory of cookies, sign-ins, history and extensions.</li>
+    <li><b>Extensions.</b> Installed per profile, from the Chrome Web Store or from a folder.</li>
+    <li><b>DevTools.</b> One action opens them for the focused tab.</li>
+    <li><b>Automation.</b> The <code>browser</code> actions drive a Chromium tab: go to an address, click, type, read the page as text and as a tree of elements, take a screenshot, run a script, wait for an element.</li>
+    <li><b>Cookie import.</b> Copies cookies from another browser's profile into one of ours. macOS asks you before it gives up the key Chrome encrypts its cookies with.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>Config</h2>
+  <p>One file, applied on save. A key binding is one stroke or a two-step chord. A bad value keeps the last good config and shows the line and the reason.</p>
+  <pre><code># ~/.config/ghostinshell/config.toml
+theme = "twilight"
+font-family = "JetBrains Mono"
+font-size = 13
+shell = "/bin/zsh"
+scrollback-limit = "10MB"
+background-image = "~/Pictures/wall.jpg"
+background-image-opacity = 1.0
+background-opacity = 0.7
+background-blur = 50
+
+[sidebar]
+workspaces = "left"
+filetree = "right"
+show = ["title", "directory", "git-branch"]
+tint = "#000000"
+tint-opacity = 0.7
+
+[browser]
+engine = "chromium"
+profile = "default"
+
+[socket]
+access = "panes"
+
+[memory]
+hidden-pages-budget = "512MB"
+hibernate-after = "30m"
+free-idle-agents-after = "15m"
+
+[agents.claude]
+command = "claude-agent-acp"
+
+[keys]
+"cmd+n" = "workspace.new"
+"cmd+t" = "tab.new-terminal"
+"cmd+d" = "pane.split-right"
+"cmd+shift+d" = "pane.split-down"
+"cmd+shift+l" = "tab.new-browser"
+"cmd+alt+b" = "filetree.toggle"
+"ctrl+cmd+shift+d" = "diff.open"
+"ctrl+b c" = "tab.new-terminal"</code></pre>
+  <h3>Appearance</h3>
+  <ul>
+    <li><b>Theme.</b> The one built-in theme is <code>twilight</code>, the Twilight colours you run in cmux. Theme files and a second built-in theme come with milestone 2.</li>
+    <li><b>Background image.</b> <code>background-image</code> names a picture by its path, and the repository ships none. It is drawn in the terminal area, scaled to cover and centred, at <code>background-image-opacity</code>.</li>
+    <li><b>See-through chrome.</b> The left sidebar, the tab bars and the right sidebar are drawn at <code>background-opacity</code>, with what lies behind the window blurred by <code>background-blur</code>.</li>
+    <li><b>Sidebar tint.</b> The colour <code>tint</code> is laid over both sidebars at <code>tint-opacity</code>.</li>
+  </ul>
+  <p>The key names are <span class="tag first">first values</span>. The values in the example are your look in cmux on 7 December 2026.</p>
+</section>
+
+<section>
+  <h2>Memory under long sessions</h2>
+  <ol>
+    <li>Scrollback has a limit per terminal and lives in the daemon only. The app mirrors the visible screen.</li>
+    <li>Nothing is allocated per frame: the render state and paint buffers are reused.</li>
+    <li>Glyphs live in GPUI's one atlas. The terminal adds no cache of its own.</li>
+    <li>A hidden terminal paints nothing, and the app drops its mirror. Its shell keeps running in the daemon.</li>
+    <li>A hidden Chromium tab is frozen. When hidden web views together hold more than 512 MB <span class="tag first">first value</span>, the ones hidden longest unload. The address, history and scroll position are kept.</li>
+    <li>A workspace not opened for 30 minutes <span class="tag first">first value</span> hibernates: its browser, Markdown, file and diff tabs unload and its simulator tabs stop their stream. Its terminals keep running.</li>
+    <li>An agent whose chat is hidden and whose last turn ended 15 minutes ago <span class="tag first">first value</span> is ended, sooner under memory pressure. Showing the chat starts it and resumes the session. An agent that cannot resume is left running.</li>
+    <li>A chat keeps its transcript on disk, and the app holds only the messages near the ones on screen.</li>
+    <li>A hidden simulator tab stops its frame stream, and a visible one holds one frame.</li>
+    <li>An image is decoded at the size it is shown. A text file over 5 MB <span class="tag first">first value</span> opens read-only.</li>
+    <li>The file tree loads a folder when it opens and watches only open folders.</li>
+    <li>Closing a tab frees everything it held, including its agent or helper process, and a test counts it.</li>
+    <li>Test builds give the library a counting allocator, so a test reads the bytes one terminal holds.</li>
+  </ol>
+  <p>The task manager shows where memory goes while the app runs. It lists CPU and memory by window, workspace, pane and process: the process tree under each shell and agent, Chromium's processes, the app and the daemon. It opens in the app and as <code>gis top</code>.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Measure, checked by <span class="mono">make soak</span></th><th>Budget <span class="tag first">first values</span></th></tr></thead>
+      <tbody>
+        <tr><td>Memory of the app with one window, one idle terminal and no browser tab</td><td class="num">150 MB</td></tr>
+        <tr><td>Memory of the daemon with one idle terminal</td><td class="num">30 MB</td></tr>
+        <tr><td>Each further terminal with full scrollback, app and daemon together</td><td class="num">scrollback limit + 8 MB</td></tr>
+        <tr><td>Growth while 2 GB more output passes through a full terminal</td><td class="num">5 MB</td></tr>
+        <tr><td>Growth after 1,000 tabs of every kind but browser and simulator are opened and closed</td><td class="num">5 MB</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>Build order</h2>
+  <p>Four milestones. Each is built in the order of its list and ends when its last line is true in the running app.</p>
+  <ol class="steps">
+    <li><div class="ms"><b>Working prototype.</b> Terminals in workspaces, panes and tabs, owned by the daemon.
+      <ul>
+        <li><b>Skeleton.</b> The Cargo workspace, libghostty-vt linked, <code>make check</code>, a check on GitHub for macOS, the daemon answering on its socket, an empty window that connects to it.</li>
+        <li><b>One terminal.</b> The daemon owns the shell; the app attaches and paints. Keyboard, mouse, input method, resize, selection, copy and paste, scrollback. The soak test starts here.</li>
+        <li><b>Workspaces, panes and tabs.</b> The left sidebar with title, directory and branch; splits both ways; a tab bar per pane holding terminal tabs; zoom and equalize.</li>
+        <li><b>Actions.</b> The action catalog, hotkeys and chords at their default keys, the command palette.</li>
+        <li><b>Config and look.</b> The config file read once at start; the built-in theme <code>twilight</code>; the background image; see-through blurred sidebars and tab bars with the sidebar tint.</li>
+        <li><b>Socket access.</b> Who may connect, with the default that lets in only processes started inside a pane.</li>
+      </ul>
+      <p class="done"><b>Done when</b> you open workspaces, split panes and open terminal tabs with hotkeys, run ordinary shell commands and programs in them (<code>bash</code>, <code>cd</code>, <code>rm -rf</code>, <code>claude</code>, any other), quit the app and open it again, and every shell is still running with its scrollback. With your config the window shows the Twilight theme, your background image, and see-through blurred sidebars.</p></div></li>
+    <li><div class="ms"><b>Config, command line and files.</b>
+      <ul>
+        <li><b>Config and themes.</b> The rest of the TOML file, theme files, the keymap, apply on save.</li>
+        <li><b>Command line, MCP and docs.</b> <code>gis</code> with one command per action, <code>gis mcp</code>, the generated docs.</li>
+        <li><b>File tree and file tabs.</b> The right sidebar, see-through and tinted like the left one, <code>file.open</code>, the editor with save, the Markdown viewer, image and PDF previews, drag and drop.</li>
+        <li><b>Diff tabs.</b> Reading git, the diff view, jumps by file and by hunk.</li>
+      </ul>
+      <p class="done"><b>Done when</b> saving the config file changes the theme and a key in the running app, an agent in a pane splits it through <code>gis mcp</code>, a file from the tree opens as text, Markdown, an image and a PDF, and the diff of the working tree opens in a tab.</p></div></li>
+    <li><div class="ms"><b>Browser.</b>
+      <ul>
+        <li><b>Hosting Chromium.</b> An investigation of how Chromium sits inside the app's window.</li>
+        <li><b>Browser tabs.</b> Chromium, the address bar, profiles, extensions, DevTools, the WebKit option, freezing and unloading hidden pages.</li>
+        <li><b>Browser automation.</b> The <code>browser</code> actions and cookie import.</li>
+      </ul>
+      <p class="done"><b>Done when</b> a browser tab shows a signed-in site in a profile, with an extension and DevTools, an agent in a pane goes to a page, clicks, types, reads and takes a screenshot through <code>gis</code>, and hidden pages stay inside their memory budget.</p></div></li>
+    <li><div class="ms"><b>Agents, simulator and long sessions.</b>
+      <ul>
+        <li><b>Agent chat.</b> A check that the two agents can resume, then agents in the daemon, the chat view, permission prompts, ending and resuming idle agents.</li>
+        <li><b>iOS simulator.</b> An investigation of how to stream and touch, then the helper and the simulator view.</li>
+        <li><b>Task manager.</b> Usage by window, workspace, pane and process, in the app and as <code>gis top</code>.</li>
+        <li><b>Long sessions.</b> Every budget holds, and after the machine restarts the layout, directories, browser addresses and chat transcripts come back.</li>
+      </ul>
+      <p class="done"><b>Done when</b> a chat tab runs Claude Code and the idle agent is ended and then resumed when its chat is shown, a simulator tab shows a booted simulator and takes a tap, <code>gis top</code> lists usage by pane, the soak test passes every budget, and after the machine restarts the layout comes back.</p></div></li>
+  </ol>
+  <p>Later: Linux, notification rings and the unread list, workspace groups and pinning, workspaces over ssh, agent forks and teams, video previews, more sidebar details, automatic updates.</p>
+</section>
+
+<section>
+  <h2>Libraries</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Library</th><th>Use</th><th>Licence</th></tr></thead>
+      <tbody>
+        <tr><td><a href="https://libghostty.tip.ghostty.org/">libghostty-vt 1.0.2</a></td><td>Terminal parser, screen state, scrollback, render state, key and mouse encoding</td><td>MIT</td></tr>
+        <tr><td><a href="https://github.com/uzaaft/libghostty-rs">libghostty-vt crate</a></td><td>The safe Rust interface to it. Building it needs Zig 0.17.</td><td>MIT or Apache-2.0</td></tr>
+        <tr><td><a href="https://github.com/longbridge/gpui-kit">GPUI Kit 0.13</a></td><td>GPUI with components: dock layout, tabs, tree, long lists, code view, Markdown renderer, themes, UI tests without a display</td><td>Apache-2.0</td></tr>
+        <tr><td><a href="https://github.com/zed-industries/gpui">GPUI</a></td><td>The UI framework under the kit</td><td>Apache-2.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/portable-pty">portable-pty 0.9</a></td><td>Starts the shell on a PTY</td><td>MIT</td></tr>
+        <tr><td><a href="https://github.com/tauri-apps/wry">wry 0.58</a></td><td>The WebKit engine of browser tabs and PDF previews</td><td>MIT or Apache-2.0</td></tr>
+        <tr><td><a href="https://github.com/tauri-apps/cef-rs">cef 158</a></td><td>Rust bindings to the Chromium Embedded Framework, the engine of browser tabs</td><td>MIT or Apache-2.0. CEF is BSD; Chromium carries its own notices.</td></tr>
+        <tr><td><a href="https://github.com/modelcontextprotocol/rust-sdk">rmcp 3.12</a></td><td>The MCP server behind <span class="mono">gis mcp</span></td><td>Apache-2.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/clap">clap 4.6</a></td><td>The <span class="mono">gis</span> command line</td><td>MIT or Apache-2.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/sysinfo">sysinfo 0.40</a></td><td>CPU and memory of processes for the task manager</td><td>MIT</td></tr>
+        <tr><td><a href="https://github.com/agentclientprotocol/rust-sdk">agent-client-protocol 5.6</a></td><td>The protocol types and client for agent chat</td><td>Apache-2.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/similar">similar 3.2</a></td><td>The diff of two texts</td><td>Apache-2.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/toml">toml 1.2</a></td><td>Reads the config file</td><td>MIT or Apache-2.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/notify">notify 9</a></td><td>Watches the config, open folders and open files</td><td>CC0-1.0</td></tr>
+        <tr><td><a href="https://crates.io/crates/tree-sitter">tree-sitter 0.27</a></td><td>Syntax colours in the editor and the diff</td><td>MIT</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <h3>Reading</h3>
+  <ul>
+    <li><a href="https://cmux.com/docs/concepts">cmux concepts</a>, <a href="https://cmux.com/docs/nightly/next/architecture">cmux-next architecture</a> and <a href="https://cmux.com/docs/nightly/next/layout">layout</a>, the sources for the comparison</li>
+    <li><a href="https://mitchellh.com/writing/libghostty-1-0">The libghostty 1.0 announcement</a></li>
+    <li><a href="https://github.com/uzaaft/libghostty-rs/tree/main/example/ghostling_rs">Ghostling in Rust</a>, a small terminal on the same crate</li>
+    <li><a href="https://gpui-kit.com/">GPUI Kit docs</a></li>
+    <li><a href="https://docs.rs/wry/latest/wry/">wry platform notes</a></li>
+    <li><a href="https://chromiumembedded.github.io/cef/architecture.html">CEF's architecture</a>, with what its Chrome style supports</li>
+    <li><a href="https://agentclientprotocol.com/protocol/session-setup">Resuming an agent's session</a> in the Agent Client Protocol</li>
+    <li><a href="https://agentclientprotocol.com/">The Agent Client Protocol</a> and its <a href="https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp">adapter for Claude Code</a></li>
+    <li>How others stream a simulator: <a href="https://github.com/expo/serve-sim">serve-sim</a> and <a href="https://fbidb.io/idb/fbsimulatorcontrol/">FBSimulatorControl</a></li>
+  </ul>
+</section>
+
+<section class="owner">
+  <h2>What waits for you</h2>
+  <ol>
+    <li><b>Chromium inside a GPUI window.</b> This is the least proven part. Chromium's embedding framework and GPUI each expect to own the macOS application and its event loop, and its docs say extensions work only when it draws into a view of its own. An investigation opens milestone 3. The fallback is Chromium in a process of its own whose view the app places in the pane.</li>
+    <li><b>Chromium's weight.</b> It adds a framework of some hundreds of megabytes to the app, and Chromium's own third-party notices, some of them LGPL, to what ships. Ghostinshell's code stays MIT. Confirm you accept both.</li>
+    <li><b>Cookie import.</b> The one Rust library found for it has a non-standard licence, so the readers are written here. Say which browsers come first; Chrome and Safari are my first values.</li>
+    <li><b>Who may connect to the socket.</b> The default lets in only processes started inside a pane.</li>
+    <li><b>Updating the daemon</b> without ending the shells it holds is not designed yet. Until it is, an update that changes the daemon ends them.</li>
+    <li><b>The simulator's touch</b> goes through a private Apple interface that can break with an Xcode update. An investigation opens the simulator part of milestone 4.</li>
+    <li><b>Agent adapters, for the chat tab only.</b> Running <code>claude</code> or <code>codex</code> in a terminal tab needs nothing extra. The chat tab draws messages, tool calls and permission buttons itself, so it needs the agent to send structured messages instead of a terminal screen, and Claude Code and Codex do that through <code>claude-agent-acp</code> and <code>codex-acp</code>, which you install. Ending and resuming an idle agent works only for an agent that says it can resume.</li>
+    <li><b>Zig on every build machine.</b> The Rust binding builds libghostty-vt with Zig 0.17.</li>
+    <li><b>The first values:</b> the names <code>gisd</code> and <code>gis</code>, macOS 14, the five memory budgets, 512 MB for hidden pages, 30 minutes before a workspace hibernates, 15 minutes before an idle agent ends, 5 MB for a text file.</li>
+    <li><b>The GitHub repository</b> <code>ghostinshell</code> does not exist yet. Nothing is committed or pushed.</li>
+  </ol>
+</section>
+
+<footer>Ghostinshell · MIT · version 6, written 7 December 2026</footer>
+
+</main>
+</body>
+</html>
