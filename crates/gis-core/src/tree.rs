@@ -836,7 +836,6 @@ mod tests {
         tree.pane_zoom().unwrap();
         tree.pane_focus(b).unwrap();
         assert_eq!(zoomed(&tree), Some(b));
-        tree.pane_focus(a).unwrap();
         tree.tab_close(Some(tb)).unwrap();
         assert_eq!(selected(&tree).pane(b), None);
         assert_eq!(zoomed(&tree), None);
