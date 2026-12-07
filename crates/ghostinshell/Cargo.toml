@@ -4,3 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+gis-proto = { path = "../gis-proto" }
+gis-ui = { path = "../gis-ui" }
+gpui-kit.workspace = true
