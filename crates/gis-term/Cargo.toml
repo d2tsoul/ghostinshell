@@ -1,0 +1,9 @@
+[package]
+name = "gis-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libghostty-vt.workspace = true
