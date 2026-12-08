@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -19,16 +20,38 @@ pub enum SessionEvent {
 }
 
 /// One program on a PTY, the `Terminal` it draws into, and the one thread
-/// that reads the PTY. Closing or dropping it ends the program, reaps it,
-/// joins the thread and closes both PTY descriptors.
+/// that reads the PTY. `end` ends the program, reaps it and joins the
+/// thread, whoever else holds the session; dropping it also closes both
+/// PTY descriptors.
 pub struct Session {
     pty: Arc<Mutex<Pty>>,
     terminal: Arc<Mutex<Terminal>>,
     input: PtyInput,
-    reader: Option<JoinHandle<()>>,
-    /// Dropped to stop the reader, which polls the other end.
-    stop: Option<UnixStream>,
+    /// Taken by the one `end` that runs, and held while it runs.
+    reader: Mutex<Option<JoinHandle<()>>>,
+    /// Dropped to stop the reader, which polls the other end; a byte
+    /// written to it wakes the reader to write waiting input.
+    stop: Mutex<Option<UnixStream>>,
     pid: u32,
+    subscribers: Arc<Mutex<Subscribers>>,
+}
+
+/// How many output chunks, each at most 64 KB, a subscriber's queue holds
+/// before the subscriber is dropped: at most 4 MB.
+const QUEUE: usize = 64;
+
+/// How many typed bytes wait for a program that reads no input. Bytes typed
+/// while that many wait are dropped: the program gets the bytes typed first,
+/// in order, and loses the later ones.
+const INPUT_LIMIT: usize = 4 << 20;
+
+/// The queues of everyone subscribed to a session's output.
+#[derive(Default)]
+struct Subscribers {
+    next: u64,
+    senders: Vec<(u64, SyncSender<SessionEvent>)>,
+    /// Set when the reader has ended: the exit status, if the program was reaped.
+    ended: Option<Option<u32>>,
 }
 
 impl Session {
@@ -44,39 +67,100 @@ impl Session {
         let mut terminal = Terminal::new(cols, rows, scrollback_limit).map_err(io::Error::other)?;
         let pty = Pty::spawn(program, args, cwd, env, cols, rows)?;
         let pid = pty.pid();
-        let input = PtyInput(Arc::new(Mutex::new(pty.writer()?)));
+        let input = PtyInput(Arc::new(Mutex::new(Input {
+            writer: pty.writer()?,
+            waiting: VecDeque::new(),
+        })));
         terminal
             .set_pty_writer(input.clone())
             .map_err(io::Error::other)?;
         let output = pty.reader()?;
         let master = pty.master_fd()?;
+        set_nonblocking(master)?;
         let (stop, stopped) = UnixStream::pair()?;
+        stop.set_nonblocking(true)?;
+        stopped.set_nonblocking(true)?;
 
         let pty = Arc::new(Mutex::new(pty));
         let terminal = Arc::new(Mutex::new(terminal));
         let (events, receiver) = channel();
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let reader = {
-            let pty = Arc::clone(&pty);
-            let terminal = Arc::clone(&terminal);
+            let shared = Shared {
+                terminal: Arc::clone(&terminal),
+                pty: Arc::clone(&pty),
+                subscribers: Arc::clone(&subscribers),
+                input: input.clone(),
+            };
             thread::Builder::new()
                 .name(format!("gis-term-reader-{pid}"))
-                .spawn(move || {
-                    read_until_exit(output, master, &stopped, pid, &terminal, &pty, &events)
-                })?
+                .spawn(move || read_until_exit(output, master, &stopped, pid, &shared, &events))?
         };
         let session = Self {
             pty,
             terminal,
             input,
-            reader: Some(reader),
-            stop: Some(stop),
+            reader: Mutex::new(Some(reader)),
+            stop: Mutex::new(Some(stop)),
             pid,
+            subscribers,
         };
         Ok((session, receiver))
     }
 
+    /// Writes typed input without waiting for the program to read it. What
+    /// the PTY has no room for waits, up to `INPUT_LIMIT` bytes, and the
+    /// reader thread writes it as the program reads; the rest is dropped,
+    /// as is all input once the program has ended.
     pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
-        lock(&self.input.0).write_all(bytes)
+        if lock(&self.subscribers).ended.is_some() {
+            return Ok(());
+        }
+        let mut input = lock(&self.input.0);
+        let idle = input.waiting.is_empty();
+        let written = if idle {
+            write_now(&mut input.writer, bytes)?
+        } else {
+            0
+        };
+        let room = INPUT_LIMIT.saturating_sub(input.waiting.len());
+        let rest = &bytes[written..];
+        input.waiting.extend(&rest[..rest.len().min(room)]);
+        let wake = idle && !input.waiting.is_empty();
+        drop(input);
+        if wake && let Some(mut stop) = lock(&self.stop).as_ref() {
+            // Full only when a wake is already pending.
+            let _ = stop.write(&[0]);
+        }
+        Ok(())
+    }
+
+    /// The visible screen as bytes and a queue of every later `Output`,
+    /// then `Exited`: taken under the terminal's lock, so the queue starts
+    /// exactly where the screen ends. A subscriber whose queue is full is
+    /// dropped and its queue hangs up; it subscribes again for a new screen.
+    /// Fails once the reader has ended without reaping the program.
+    pub fn subscribe(&self) -> io::Result<(u64, Vec<u8>, Receiver<SessionEvent>)> {
+        let terminal = lock(&self.terminal);
+        let screen = terminal.screen_bytes().map_err(io::Error::other)?;
+        let (sender, events) = sync_channel(QUEUE);
+        let mut subscribers = lock(&self.subscribers);
+        subscribers.next += 1;
+        let id = subscribers.next;
+        match subscribers.ended {
+            None => subscribers.senders.push((id, sender)),
+            Some(Some(status)) => {
+                let _ = sender.try_send(SessionEvent::Exited(status));
+            }
+            Some(None) => return Err(io::Error::other("the program ended unreaped")),
+        }
+        Ok((id, screen, events))
+    }
+
+    pub fn unsubscribe(&self, id: u64) {
+        lock(&self.subscribers)
+            .senders
+            .retain(|(each, _)| *each != id);
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
@@ -112,46 +196,95 @@ impl Session {
         lock(&self.terminal)
     }
 
+    /// Ends the program within its grace period, reaps it and joins the
+    /// reader, however many others hold this session. It runs once: a call
+    /// racing it returns when it has. Afterwards `subscribe` gives `Exited`
+    /// at once, input is dropped, and the screen and scrollback stay.
+    pub fn end(&self) {
+        let mut reader = lock(&self.reader);
+        let Some(running) = reader.take() else {
+            return;
+        };
+        pty::end(self.pid, |signal| lock(&self.pty).signal(signal));
+        // The child has exited or been killed, but a process it started can
+        // still hold the PTY open, so the reader may never see the end of
+        // its output. Waking it ends its read; it then reaps the child.
+        drop(lock(&self.stop).take());
+        let _ = running.join();
+    }
+
     pub fn close(self) {}
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        pty::end(self.pid, |signal| lock(&self.pty).signal(signal));
-        // The child has exited or been killed, but a process it started can
-        // still hold the PTY open, so the reader may never see the end of
-        // its output. Waking it ends its read; it then reaps the child.
-        drop(self.stop.take());
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+        self.end();
+    }
+}
+
+/// The PTY's input, shared by `write_input`, the reader thread and the
+/// terminal's answers to queries. The master is non-blocking, so no write
+/// here waits for the program, and the lock is held only while writing what
+/// the PTY takes at once.
+#[derive(Clone)]
+struct PtyInput(Arc<Mutex<Input>>);
+
+struct Input {
+    writer: Box<dyn Write + Send>,
+    /// Typed bytes the PTY had no room for yet, at most `INPUT_LIMIT`.
+    waiting: VecDeque<u8>,
+}
+
+impl Input {
+    /// Writes the waiting input the PTY has room for. Input for a program
+    /// whose PTY fails is dropped.
+    fn write_waiting(&mut self) {
+        loop {
+            let (front, _) = self.waiting.as_slices();
+            match write_now(&mut self.writer, front) {
+                Ok(0) => break,
+                Ok(n) => drop(self.waiting.drain(..n)),
+                Err(_) => self.waiting.clear(),
+            }
+        }
+        if self.waiting.is_empty() {
+            self.waiting = VecDeque::new();
         }
     }
 }
 
-/// The PTY's input, shared by `write_input` and the terminal's answers to
-/// queries.
-#[derive(Clone)]
-struct PtyInput(Arc<Mutex<Box<dyn Write + Send>>>);
-
+/// The terminal's answers to queries, written while the reader thread holds
+/// the terminal, so they never wait: they go ahead of typed input that
+/// waits, and what of an answer the PTY has no room for is dropped. A
+/// program that leaves its input unread while it asks gets no answer.
 impl Write for PtyInput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        lock(&self.0).write(bytes)
+        write_now(&mut lock(&self.0).writer, bytes)?;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        lock(&self.0).flush()
+        Ok(())
     }
 }
 
-/// Reads `output` into the terminal until it ends or `stop`'s other end is
-/// dropped, then reaps the child.
+/// What the reader thread shares with its `Session`.
+struct Shared {
+    terminal: Arc<Mutex<Terminal>>,
+    pty: Arc<Mutex<Pty>>,
+    subscribers: Arc<Mutex<Subscribers>>,
+    input: PtyInput,
+}
+
+/// Reads `output` into the terminal and to every subscriber, and writes
+/// waiting input as the PTY has room, until the output ends or `stop`'s
+/// other end is dropped; then reaps the child.
 fn read_until_exit(
     mut output: Box<dyn Read + Send>,
     master: RawFd,
     stop: &UnixStream,
     pid: u32,
-    terminal: &Mutex<Terminal>,
-    pty: &Mutex<Pty>,
+    shared: &Shared,
     events: &Sender<SessionEvent>,
 ) {
     let mut buffer = vec![0; 65_536];
@@ -161,29 +294,106 @@ fn read_until_exit(
         revents: 0,
     });
     loop {
+        let waiting = !lock(&shared.input.0).waiting.is_empty();
+        fds[0].events = if waiting {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if fds[1].revents != 0 {
+        if fds[1].revents != 0 && !woken(stop) {
             break;
+        }
+        if fds[0].revents & libc::POLLOUT != 0 {
+            lock(&shared.input.0).write_waiting();
+        }
+        if fds[0].revents & !libc::POLLOUT == 0 {
+            continue;
         }
         match output.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
-                lock(terminal).write(&buffer[..n]);
-                let _ = events.send(SessionEvent::Output(buffer[..n].to_vec()));
+                let bytes = &buffer[..n];
+                let mut terminal = lock(&shared.terminal);
+                terminal.write(bytes);
+                lock(&shared.subscribers).senders.retain(|(_, sender)| {
+                    sender
+                        .try_send(SessionEvent::Output(bytes.to_vec()))
+                        .is_ok()
+                });
+                drop(terminal);
+                let _ = events.send(SessionEvent::Output(bytes.to_vec()));
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
             Err(_) => break,
         }
     }
     pty::wait_for_exit(pid);
-    if let Ok(status) = lock(pty).reap() {
+    let status = lock(&shared.pty).reap().ok();
+    let mut subscribers = lock(&shared.subscribers);
+    subscribers.ended = Some(status);
+    for (_, sender) in subscribers.senders.drain(..) {
+        if let Some(status) = status {
+            let _ = sender.try_send(SessionEvent::Exited(status));
+        }
+    }
+    drop(subscribers);
+    if let Some(status) = status {
         let _ = events.send(SessionEvent::Exited(status));
     }
+}
+
+/// Writes as much of `bytes` as the PTY takes now and says how much.
+fn write_now(writer: &mut impl Write, bytes: &[u8]) -> io::Result<usize> {
+    let mut written = 0;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(written)
+}
+
+/// Reads the wake bytes on `stop`: true when woken, false when its other
+/// end is gone.
+fn woken(mut stop: &UnixStream) -> bool {
+    let mut bytes = [0; 64];
+    loop {
+        match stop.read(&mut bytes) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Sets `O_NONBLOCK` on `fd`'s open file, which the PTY's reader and writer
+/// share: portable-pty duplicates them from the master.
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: F_GETFL reads the flags of `fd`, which the `Pty` keeps open
+    // while the session lives, and touches no memory of ours.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: F_SETFL on that same open descriptor sets its status flags
+    // only; it takes an int and touches no memory of ours.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -194,6 +404,7 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::{Session, SessionEvent};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
     use std::time::{Duration, Instant};
@@ -439,6 +650,174 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
 
         close_within_2_seconds(session, &events);
+    }
+
+    #[test]
+    fn a_subscriber_gets_the_screen_then_the_output_after_it() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"echo $((20+1))-before\r").unwrap();
+        read_until_contains(&events, "21-before");
+        let (_, screen, subscribed) = session.subscribe().unwrap();
+        assert!(String::from_utf8_lossy(&screen).contains("21-before"));
+
+        session.write_input(b"echo $((20+2))-after\r").unwrap();
+        let after = read_until_contains(&subscribed, "22-after");
+        assert!(!after.contains("21-before"), "{after:?}");
+    }
+
+    #[test]
+    fn a_full_subscriber_is_dropped_and_the_shell_runs_on() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        let (_, _, stalled) = session.subscribe().unwrap();
+        session
+            .write_input(b"yes 0123456789012345678901234567890123456789012345678 | head -c 8388608; echo $((40+4))-done\r")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut tail = Vec::new();
+        while !String::from_utf8_lossy(&tail).contains("44-done") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left) {
+                Ok(SessionEvent::Output(bytes)) => {
+                    tail.drain(..tail.len().saturating_sub(64));
+                    tail.extend(bytes);
+                }
+                other => panic!("no 44-done within 30 s: {other:?}"),
+            }
+        }
+
+        let queued = stalled.try_iter().count();
+        assert!(queued <= super::QUEUE, "{queued} chunks queued");
+        assert_eq!(stalled.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn a_subscriber_after_the_exit_gets_the_status() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"exit 4\r").unwrap();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+            if let SessionEvent::Exited(status) = event {
+                assert_eq!(status, 4);
+                break;
+            }
+        }
+        let (_, _, subscribed) = session.subscribe().unwrap();
+        assert_eq!(subscribed.try_recv(), Ok(SessionEvent::Exited(4)));
+        assert_eq!(subscribed.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn end_ends_the_shell_whoever_else_holds_the_session() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"echo $((30+3))-ready\r").unwrap();
+        read_until_contains(&events, "33-ready");
+        let session = Arc::new(session);
+        let (_, _, attached) = session.subscribe().unwrap();
+        let pid = session.pid() as libc::pid_t;
+
+        let started = Instant::now();
+        let (ended, done) = channel();
+        for _ in 0..3 {
+            let (session, ended) = (Arc::clone(&session), ended.clone());
+            std::thread::spawn(move || {
+                session.end();
+                let _ = ended.send(());
+            });
+        }
+        for _ in 0..3 {
+            let left = Duration::from_secs(2).saturating_sub(started.elapsed());
+            assert_eq!(
+                done.recv_timeout(left),
+                Ok(()),
+                "end did not return within 2 s while others held the session"
+            );
+        }
+        let alive = unsafe { libc::kill(pid, 0) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(
+            (alive, error),
+            (-1, Some(libc::ESRCH)),
+            "shell {pid} not reaped"
+        );
+
+        let exited = attached
+            .try_iter()
+            .find(|event| matches!(event, SessionEvent::Exited(_)));
+        assert!(exited.is_some(), "the attached subscriber got no Exited");
+        let (_, _, later) = session.subscribe().unwrap();
+        assert!(matches!(later.try_recv(), Ok(SessionEvent::Exited(_))));
+        session.write_input(b"echo gone\r").unwrap();
+        let _ = session.resize(100, 30);
+        let _ = session.cwd();
+        let screen = session.terminal().screen_bytes().unwrap();
+        assert!(String::from_utf8_lossy(&screen).contains("33-ready"));
+    }
+
+    /// Writes `bytes` as input on a thread of its own and checks that
+    /// `write_input` returned within 1 second.
+    fn write_input_within_1_second(session: &Arc<Session>, bytes: Vec<u8>) {
+        let (written, done) = channel();
+        let writer = Arc::clone(session);
+        std::thread::spawn(move || {
+            let _ = written.send(writer.write_input(&bytes).is_ok());
+        });
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(1)),
+            Ok(true),
+            "write_input to a program that reads nothing did not return within 1 s"
+        );
+    }
+
+    /// A shell in raw mode, without echo, that reads no input until `then`.
+    fn not_reading(home: &Home, then: &str) -> (Arc<Session>, Receiver<SessionEvent>) {
+        let (session, events) = login_shell(home, &[], 80, 24);
+        session
+            .write_input(format!("stty raw -echo; echo raw-$((1+1)); {then}\r").as_bytes())
+            .unwrap();
+        read_until_contains(&events, "raw-2");
+        (Arc::new(session), events)
+    }
+
+    #[test]
+    fn a_query_while_typed_input_waits_stalls_no_output() {
+        let home = Home::new();
+        let (session, events) = not_reading(
+            &home,
+            "sleep 2; printf '\\033[6n'; echo after-$((2+3)); sleep 30",
+        );
+        write_input_within_1_second(&session, vec![b'x'; 65_536]);
+        read_until_contains(&events, "after-5");
+        assert!(
+            session.subscribe().is_ok(),
+            "the terminal's lock is free again"
+        );
+    }
+
+    #[test]
+    fn typed_input_waits_and_arrives_in_order() {
+        const READ: usize = 1 << 20;
+        let home = Home::new();
+        let typed = home.0.join("typed");
+        let (session, events) = not_reading(
+            &home,
+            &format!(
+                "sleep 2; head -c {READ} > {}; echo got-$((3+4))",
+                typed.display()
+            ),
+        );
+        let bytes: Vec<u8> = (b'a'..=b'z').cycle().take(8 << 20).collect();
+        write_input_within_1_second(&session, bytes.clone());
+
+        read_until_contains(&events, "got-7");
+        let read = std::fs::read(&typed).unwrap();
+        assert!(
+            read == bytes[..READ],
+            "the program read {} bytes, not the first {READ} typed",
+            read.len()
+        );
     }
 
     /// Kills a process the shell left behind when the test ends.

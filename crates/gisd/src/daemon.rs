@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use gis_config::Config;
@@ -17,6 +17,7 @@ const COLS: u16 = 80;
 const ROWS: u16 = 24;
 
 /// The live tree and one `Session` per terminal tab, shared by every connection.
+/// Sessions are handed out shared, so no call into one holds the lock.
 pub struct Daemon {
     config: Config,
     /// Where a tab starts when no focused terminal names a directory.
@@ -28,7 +29,7 @@ pub struct Daemon {
 
 struct State {
     tree: Tree,
-    sessions: HashMap<TabId, Session>,
+    sessions: HashMap<TabId, Arc<Session>>,
 }
 
 impl Daemon {
@@ -56,37 +57,55 @@ impl Daemon {
             return Err(format!("{action} runs in the app, not in gisd"));
         }
         let args = Args::parse(spec, args)?;
-        let mut closed = Vec::new();
-        let mut state = self.state();
-        let result = match spec.name {
-            "workspace.new" => self.workspace_new(&mut state),
-            "tab.new-terminal" => self.tab_new_terminal(&mut state),
-            "tab.close" => state.tab_close(args.id("tab").map(TabId), &mut closed),
+        match spec.name {
+            "workspace.new" => self.workspace_new(),
+            "tab.new-terminal" => self.tab_new_terminal(),
+            "tab.close" => self.tab_close(args.id("tab").map(TabId)),
             _ => Err(format!("gisd cannot run {action} yet")),
-        };
-        // A closing shell has a grace period to end; only this request waits for it.
-        drop(state);
-        drop(closed);
-        result
+        }
     }
 
-    fn workspace_new(&self, state: &mut State) -> Result<Value, String> {
+    /// The session of a terminal tab.
+    pub fn session(&self, tab: TabId) -> Option<Arc<Session>> {
+        self.state().sessions.get(&tab).cloned()
+    }
+
+    fn workspace_new(&self) -> Result<Value, String> {
+        let mut state = self.state();
         let (workspace, pane, tab) = state.tree.workspace_new();
-        self.start_shell(state, (workspace, pane, tab), &self.home)?;
+        self.start_shell(&mut state, (workspace, pane, tab), &self.home)?;
         Ok(json!({"workspace": workspace.0, "pane": pane.0, "tab": tab.0}))
     }
 
-    fn tab_new_terminal(&self, state: &mut State) -> Result<Value, String> {
-        let (workspace, pane, active) =
-            focused(&state.tree).ok_or_else(|| tree_error(TreeError::NoWorkspace))?;
-        let cwd = state
-            .sessions
-            .get(&active)
-            .and_then(Session::cwd)
+    fn tab_new_terminal(&self) -> Result<Value, String> {
+        let active = focused(&self.state().tree).map(|(_, _, tab)| tab);
+        let cwd = active
+            .and_then(|tab| self.session(tab))
+            .and_then(|session| session.cwd())
             .unwrap_or_else(|| self.home.clone());
+        let mut state = self.state();
+        let (workspace, pane, _) =
+            focused(&state.tree).ok_or_else(|| tree_error(TreeError::NoWorkspace))?;
         let tab = state.tree.tab_new_terminal().map_err(tree_error)?;
-        self.start_shell(state, (workspace, pane, tab), &cwd)?;
+        self.start_shell(&mut state, (workspace, pane, tab), &cwd)?;
         Ok(json!({"tab": tab.0}))
+    }
+
+    /// Closes the tab, and its pane and workspace when last. Their sessions
+    /// end after the lock is released, whoever else still holds them: a
+    /// closing shell has a grace period, and only this request waits for it.
+    fn tab_close(&self, tab: Option<TabId>) -> Result<Value, String> {
+        let closed: Vec<Arc<Session>> = {
+            let mut state = self.state();
+            let tabs = state.tree.tab_close(tab).map_err(tree_error)?;
+            tabs.iter()
+                .filter_map(|tab| state.sessions.remove(tab))
+                .collect()
+        };
+        for session in closed {
+            session.end();
+        }
+        Ok(json!({}))
     }
 
     /// Starts the shell of a tab just added to the tree, or takes the tab out again.
@@ -120,7 +139,7 @@ impl Daemon {
                     .tree
                     .set_pid(tab, session.pid())
                     .expect("the tab was just added");
-                state.sessions.insert(tab, session);
+                state.sessions.insert(tab, Arc::new(session));
                 Ok(())
             }
             Err(err) => {
@@ -132,20 +151,6 @@ impl Daemon {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl State {
-    /// Closes the tab, and its pane and workspace when last, handing their
-    /// sessions to `closed` to drop.
-    fn tab_close(
-        &mut self,
-        tab: Option<TabId>,
-        closed: &mut Vec<Session>,
-    ) -> Result<Value, String> {
-        let tabs = self.tree.tab_close(tab).map_err(tree_error)?;
-        closed.extend(tabs.iter().filter_map(|tab| self.sessions.remove(tab)));
-        Ok(json!({}))
     }
 }
 
@@ -385,6 +390,18 @@ mod tests {
         wait_for(Duration::from_secs(2), "the second shell exits", || {
             !running(second_pid)
         });
+    }
+
+    #[test]
+    fn closing_a_tab_ends_its_shell_while_another_holds_its_session() {
+        let test = Test::new();
+        let tab = test.tab("workspace.new");
+        let pid = test.pid(tab);
+        let held = test.daemon.session(tab).unwrap();
+
+        test.ok("tab.close", json!({"tab": tab.0}));
+        wait_for(Duration::from_secs(2), "the shell exits", || !running(pid));
+        assert!(held.subscribe().is_ok(), "the held session still answers");
     }
 
     #[test]

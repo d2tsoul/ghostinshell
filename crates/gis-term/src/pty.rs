@@ -6,6 +6,11 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+/// macOS can give one PTY number to two opens of `/dev/ptmx` at the same
+/// moment; the loser's open is retried ten times in the kernel and then
+/// fails with errno -6 (EREDRIVEOPEN). This process opens one PTY at a time.
+static OPENPTY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One program running on a PTY: the master side and the child.
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
@@ -25,9 +30,11 @@ impl Pty {
         cols: u16,
         rows: u16,
     ) -> io::Result<Self> {
-        let pair = native_pty_system()
-            .openpty(size(cols, rows))
-            .map_err(io::Error::other)?;
+        let pair = {
+            let _one_at_a_time = OPENPTY.lock().unwrap_or_else(|e| e.into_inner());
+            native_pty_system().openpty(size(cols, rows))
+        }
+        .map_err(io::Error::other)?;
         let mut command = CommandBuilder::new(program);
         command.args(args);
         command.cwd(cwd);
