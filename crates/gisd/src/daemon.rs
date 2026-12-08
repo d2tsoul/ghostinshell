@@ -64,10 +64,24 @@ impl Daemon {
         }
         let args = Args::parse(spec, args)?;
         match spec.name {
-            "workspace.new" => self.workspace_new(),
-            "tab.new-terminal" => self.tab_new_terminal(),
-            "tab.close" => self.tab_close(args.id("tab").map(TabId)),
-            _ => Err(format!("gisd cannot run {action} yet")),
+            "workspace.new" => self
+                .open(&self.home, |tree| {
+                    tree.workspace_new();
+                    Ok(())
+                })
+                .map(|(workspace, pane, tab)| {
+                    json!({"workspace": workspace.0, "pane": pane.0, "tab": tab.0})
+                }),
+            "workspace.close" => {
+                self.close(|tree| tree.workspace_close(args.id("workspace").map(WorkspaceId)))
+            }
+            "pane.split-right" => self.split(Tree::pane_split_right),
+            "pane.split-down" => self.split(Tree::pane_split_down),
+            "tab.new-terminal" => self
+                .open(&self.focused_cwd(), |tree| tree.tab_new_terminal().map(drop))
+                .map(|(_, _, tab)| json!({"tab": tab.0})),
+            "tab.close" => self.close(|tree| tree.tab_close(args.id("tab").map(TabId))),
+            name => self.change(name, &args),
         }
     }
 
@@ -122,36 +136,64 @@ impl Daemon {
         self.state().sessions.get(&tab).cloned()
     }
 
-    fn workspace_new(&self) -> Result<Value, String> {
-        let mut state = self.state();
-        let (workspace, pane, tab) = state.tree.workspace_new();
-        self.start_shell(&mut state, (workspace, pane, tab), &self.home)?;
-        Daemon::tree_changed(&mut state);
-        Ok(json!({"workspace": workspace.0, "pane": pane.0, "tab": tab.0}))
+    fn split(
+        &self,
+        split: fn(&mut Tree) -> Result<(PaneId, TabId), TreeError>,
+    ) -> Result<Value, String> {
+        let (_, pane, tab) = self.open(&self.focused_cwd(), |tree| split(tree).map(drop))?;
+        Ok(json!({"pane": pane.0, "tab": tab.0}))
     }
 
-    fn tab_new_terminal(&self) -> Result<Value, String> {
-        let active = focused(&self.state().tree).map(|(_, _, tab)| tab);
-        let cwd = active
-            .and_then(|tab| self.session(tab))
+    /// The focused terminal's directory, else home. Read before the state's
+    /// lock is taken, because it locks the session.
+    fn focused_cwd(&self) -> PathBuf {
+        let tab = focused(&self.state().tree).map(|(_, _, tab)| tab);
+        tab.and_then(|tab| self.session(tab))
             .and_then(|session| session.cwd())
-            .unwrap_or_else(|| self.home.clone());
-        let mut state = self.state();
-        let (workspace, pane, _) =
-            focused(&state.tree).ok_or_else(|| tree_error(TreeError::NoWorkspace))?;
-        let tab = state.tree.tab_new_terminal().map_err(tree_error)?;
-        self.start_shell(&mut state, (workspace, pane, tab), &cwd)?;
-        Daemon::tree_changed(&mut state);
-        Ok(json!({"tab": tab.0}))
+            .unwrap_or_else(|| self.home.clone())
     }
 
-    /// Closes the tab, and its pane and workspace when last. Their sessions
-    /// end after the lock is released, whoever else still holds them: a
-    /// closing shell has a grace period, and only this request waits for it.
-    fn tab_close(&self, tab: Option<TabId>) -> Result<Value, String> {
+    /// Adds a terminal tab with `add`, which focuses it, and starts its shell
+    /// in `cwd`. A shell that cannot start puts the window back as it was,
+    /// so only the ids it spent show the attempt.
+    fn open(
+        &self,
+        cwd: &Path,
+        add: impl FnOnce(&mut Tree) -> Result<(), TreeError>,
+    ) -> Result<(WorkspaceId, PaneId, TabId), String> {
+        let mut state = self.state();
+        let before = state.tree.window.clone();
+        add(&mut state.tree).map_err(tree_error)?;
+        let ids = focused(&state.tree).expect("an added tab is focused");
+        match self.spawn(ids, cwd) {
+            Ok(session) => {
+                state
+                    .tree
+                    .set_pid(ids.2, session.pid())
+                    .expect("the tab was just added");
+                state.sessions.insert(ids.2, Arc::new(session));
+                Daemon::tree_changed(&mut state);
+                Ok(ids)
+            }
+            Err(err) => {
+                state.tree.window = before;
+                Err(format!("cannot start {}: {err}", self.config.shell))
+            }
+        }
+    }
+
+    /// Takes tabs out of the tree with `close`, and their sessions out of
+    /// the state under the same lock, as a tab's drain thread relies on.
+    /// The sessions end after the lock is released, whoever else still
+    /// holds them: a closing shell has a grace period, and only this
+    /// request waits for it.
+    fn close(
+        &self,
+        close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
+    ) -> Result<Value, String> {
         let closed = {
             let mut state = self.state();
-            let closed = state.close(tab).map_err(tree_error)?;
+            let closed = state.close(close).map_err(tree_error)?;
             Daemon::tree_changed(&mut state);
             closed
         };
@@ -159,13 +201,20 @@ impl Daemon {
         Ok(json!({}))
     }
 
-    /// Starts the shell of a tab just added to the tree, or takes the tab out again.
-    fn start_shell(
+    fn change(&self, action: &str, args: &Args) -> Result<Value, String> {
+        let mut state = self.state();
+        change_layout(&mut state.tree, action, args)
+            .ok_or_else(|| format!("gisd cannot run {action} yet"))?
+            .map_err(tree_error)?;
+        Daemon::tree_changed(&mut state);
+        Ok(json!({}))
+    }
+
+    fn spawn(
         &self,
-        state: &mut State,
         (workspace, pane, tab): (WorkspaceId, PaneId, TabId),
         cwd: &Path,
-    ) -> Result<(), String> {
+    ) -> io::Result<Session> {
         let ids = [
             ("GIS_WORKSPACE_ID", workspace.0),
             ("GIS_PANE_ID", pane.0),
@@ -174,7 +223,7 @@ impl Daemon {
         .map(|(name, id)| (OsString::from(name), OsString::from(id.to_string())));
         let env: Vec<_> = self.env.iter().cloned().chain(ids).collect();
         let config = &self.config;
-        let started = Session::spawn(
+        let (session, events) = Session::spawn(
             &config.shell,
             &config.shell_args,
             cwd,
@@ -182,24 +231,9 @@ impl Daemon {
             COLS,
             ROWS,
             config.scrollback_limit,
-        )
-        .and_then(|(session, events)| {
-            drain(tab, events, Arc::downgrade(&self.state)).map(|()| session)
-        });
-        match started {
-            Ok(session) => {
-                state
-                    .tree
-                    .set_pid(tab, session.pid())
-                    .expect("the tab was just added");
-                state.sessions.insert(tab, Arc::new(session));
-                Ok(())
-            }
-            Err(err) => {
-                let _ = state.tree.tab_close(Some(tab));
-                Err(format!("cannot start {}: {err}", config.shell))
-            }
-        }
+        )?;
+        drain(tab, events, Arc::downgrade(&self.state))?;
+        Ok(session)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -208,10 +242,13 @@ impl Daemon {
 }
 
 impl State {
-    /// Takes the tab, and its pane and workspace when last, out of the tree,
-    /// and gives their sessions, to end once the lock is released.
-    fn close(&mut self, tab: Option<TabId>) -> Result<Vec<Arc<Session>>, TreeError> {
-        let tabs = self.tree.tab_close(tab)?;
+    /// Takes tabs out of the tree with `close`, and gives their sessions,
+    /// to end once the lock is released.
+    fn close(
+        &mut self,
+        close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
+    ) -> Result<Vec<Arc<Session>>, TreeError> {
+        let tabs = close(&mut self.tree)?;
         Ok(tabs
             .iter()
             .filter_map(|tab| self.sessions.remove(tab))
@@ -313,6 +350,26 @@ fn focused(tree: &Tree) -> Option<(WorkspaceId, PaneId, TabId)> {
     Some((workspace.id, pane.id, pane.active_tab))
 }
 
+/// Runs an action that changes only the tree's selection, focus, zoom,
+/// ratios or titles; `None` for any other.
+fn change_layout(tree: &mut Tree, action: &str, args: &Args) -> Option<Result<(), TreeError>> {
+    Some(match action {
+        "workspace.rename" => tree.workspace_rename(args.text("title")),
+        "workspace.select" => tree.workspace_select(WorkspaceId(args.required_id("workspace"))),
+        "workspace.next" => tree.workspace_next(),
+        "workspace.previous" => tree.workspace_previous(),
+        "pane.focus" => tree.pane_focus(PaneId(args.required_id("pane"))),
+        "pane.focus-next" => tree.pane_focus_next(),
+        "pane.focus-previous" => tree.pane_focus_previous(),
+        "pane.zoom" => tree.pane_zoom(),
+        "pane.equalize" => tree.pane_equalize(),
+        "tab.select" => tree.tab_select(TabId(args.required_id("tab"))),
+        "tab.next" => tree.tab_next(),
+        "tab.previous" => tree.tab_previous(),
+        _ => return None,
+    })
+}
+
 fn tree_error(err: TreeError) -> String {
     err.to_string()
 }
@@ -335,7 +392,7 @@ fn drain(tab: TabId, events: Receiver<SessionEvent>, state: Weak<Mutex<State>>) 
                     return;
                 }
                 let closed = state
-                    .close(Some(tab))
+                    .close(|tree| tree.tab_close(Some(tab)))
                     .expect("a tab with a session is in the tree");
                 Daemon::tree_changed(&mut state);
                 closed
@@ -379,6 +436,17 @@ impl<'a> Args<'a> {
 
     fn id(&self, name: &str) -> Option<u64> {
         self.0.get(name).and_then(Value::as_u64)
+    }
+
+    fn required_id(&self, name: &str) -> u64 {
+        self.id(name).expect("parse checks each required arg")
+    }
+
+    fn text(&self, name: &str) -> &'a str {
+        self.0
+            .get(name)
+            .and_then(Value::as_str)
+            .expect("parse checks each required arg")
     }
 }
 
@@ -596,5 +664,578 @@ mod tests {
         assert_eq!(test.daemon.tree(), before);
         assert_eq!(test.daemon.state().sessions.len(), 1);
         assert!(running(pid), "the shell still runs");
+    }
+
+    use gis_core::tree::{Axis, SplitTree, Workspace};
+    use std::collections::HashSet;
+
+    fn split(axis: Axis, ratio: f32, a: SplitTree, b: SplitTree) -> SplitTree {
+        SplitTree::Split {
+            axis,
+            ratio,
+            children: Box::new([a, b]),
+        }
+    }
+
+    fn leaf(pane: PaneId) -> SplitTree {
+        SplitTree::Leaf(pane)
+    }
+
+    fn selected(tree: &Tree) -> &Workspace {
+        tree.workspace(tree.window.selected_workspace.unwrap())
+            .unwrap()
+    }
+
+    impl Test {
+        fn tree(&self) -> Tree {
+            self.daemon.state().tree.clone()
+        }
+
+        /// A subscriber with no thread: each tree sent stays in its slot.
+        fn mailbox(&self) -> Arc<Mailbox> {
+            let mailbox = Arc::new(Mailbox::default());
+            self.daemon.state().subscribers.push(Arc::clone(&mailbox));
+            mailbox
+        }
+
+        /// Panes A, B and C: the root split right into A and a split down
+        /// of B and C, C focused. A's shell ran `cd /private/tmp` first.
+        fn three_panes(&self) -> ([PaneId; 3], [TabId; 3], [Value; 2]) {
+            let a_tab = self.tab("workspace.new");
+            self.daemon.state().sessions[&a_tab]
+                .write_input(b"cd /private/tmp\r")
+                .unwrap();
+            wait_for(
+                Duration::from_secs(10),
+                "the first shell is in /private/tmp",
+                || self.cwd(a_tab) == Some(PathBuf::from("/private/tmp")),
+            );
+            let a = selected(&self.tree()).focused_pane;
+            let right = self.ok("pane.split-right", json!({}));
+            let down = self.ok("pane.split-down", json!({}));
+            let id = |ok: &Value, key: &str| ok[key].as_u64().unwrap();
+            (
+                [a, PaneId(id(&right, "pane")), PaneId(id(&down, "pane"))],
+                [a_tab, TabId(id(&right, "tab")), TabId(id(&down, "tab"))],
+                [right, down],
+            )
+        }
+    }
+
+    /// The tree a subscriber was sent since the last call, if any.
+    fn sent(mailbox: &Mailbox) -> Option<Tree> {
+        match std::mem::take(&mut *lock(&mailbox.slot)) {
+            Slot::Ready(line) => match serde_json::from_slice(&line).unwrap() {
+                DaemonMessage::Tree { tree } => Some(tree),
+                other => panic!("a subscriber was sent {other:?}"),
+            },
+            Slot::Waiting => None,
+            Slot::Closed => panic!("the mailbox is closed"),
+        }
+    }
+
+    #[test]
+    fn criterion_1_splits_start_their_shells_in_the_focused_terminals_directory() {
+        let test = Test::new();
+        let mailbox = test.mailbox();
+        let ([a, b, c], [_, b_tab, c_tab], [right, down]) = test.three_panes();
+
+        assert_eq!(right, json!({"pane": b.0, "tab": b_tab.0}));
+        assert_eq!(down, json!({"pane": c.0, "tab": c_tab.0}));
+        let tree = test.tree();
+        let workspace = selected(&tree);
+        assert_eq!(
+            workspace.root,
+            split(
+                Axis::Right,
+                0.5,
+                leaf(a),
+                split(Axis::Down, 0.5, leaf(b), leaf(c))
+            )
+        );
+        assert_eq!(workspace.focused_pane, c);
+        assert_eq!(sent(&mailbox), Some(tree.clone()), "the last split's tree");
+        for (pane, tab) in [(b, b_tab), (c, c_tab)] {
+            let pane = workspace.pane(pane).unwrap();
+            assert_eq!(pane.active_tab, tab);
+            let pid = test.pid(tab);
+            assert!(running(pid), "the shell of tab {} runs", tab.0);
+            assert_eq!(
+                pane.tabs[0].kind,
+                gis_core::tree::TabKind::Terminal { pid: Some(pid) }
+            );
+            wait_for(
+                Duration::from_secs(10),
+                &format!("tab {}'s shell is in /private/tmp", tab.0),
+                || test.cwd(tab) == Some(PathBuf::from("/private/tmp")),
+            );
+        }
+    }
+
+    #[test]
+    fn criterion_2_focus_zoom_and_equalize() {
+        let test = Test::new();
+        let ([a, b, c], ..) = test.three_panes();
+        let focused = || selected(&test.tree()).focused_pane;
+        let zoomed = || selected(&test.tree()).zoomed_pane;
+
+        assert_eq!(test.ok("pane.focus-next", json!({})), json!({}));
+        assert_eq!(focused(), a);
+        assert_eq!(test.ok("pane.focus-previous", json!({})), json!({}));
+        assert_eq!(focused(), c);
+        assert_eq!(test.ok("pane.focus", json!({"pane": b.0})), json!({}));
+        assert_eq!(focused(), b);
+        assert_eq!(test.ok("pane.zoom", json!({})), json!({}));
+        assert_eq!(zoomed(), Some(b));
+        assert_eq!(test.ok("pane.zoom", json!({})), json!({}));
+        assert_eq!(zoomed(), None);
+
+        test.daemon.state().tree.window.workspaces[0].root = split(
+            Axis::Right,
+            0.3,
+            leaf(a),
+            split(Axis::Down, 0.3, leaf(b), leaf(c)),
+        );
+        assert_eq!(test.ok("pane.equalize", json!({})), json!({}));
+        assert_eq!(
+            selected(&test.tree()).root,
+            split(
+                Axis::Right,
+                0.5,
+                leaf(a),
+                split(Axis::Down, 0.5, leaf(b), leaf(c))
+            )
+        );
+    }
+
+    #[test]
+    fn criterion_4_workspaces_step_select_rename_and_close() {
+        let test = Test::new();
+        let w1_tab = test.tab("workspace.new");
+        test.tab("workspace.new");
+        let tree = test.tree();
+        let [w1, w2] = [0, 1].map(|i| tree.window.workspaces[i].id);
+        let w1_pid = test.pid(w1_tab);
+        let selected_id = || test.tree().window.selected_workspace;
+        assert_eq!(selected_id(), Some(w2));
+
+        assert_eq!(test.ok("workspace.next", json!({})), json!({}));
+        assert_eq!(selected_id(), Some(w1));
+        assert_eq!(test.ok("workspace.previous", json!({})), json!({}));
+        assert_eq!(selected_id(), Some(w2));
+        let select = json!({"workspace": w1.0});
+        assert_eq!(test.ok("workspace.select", select), json!({}));
+        assert_eq!(selected_id(), Some(w1));
+        assert_eq!(
+            test.ok("workspace.rename", json!({"title": "api"})),
+            json!({})
+        );
+        assert_eq!(test.tree().workspace(w1).unwrap().title, "api");
+        assert_eq!(test.tree().workspace(w2).unwrap().title, "Workspace 2");
+
+        assert_eq!(test.ok("workspace.close", json!({})), json!({}));
+        let tree = test.tree();
+        let ids: Vec<_> = tree.window.workspaces.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [w2]);
+        assert_eq!(tree.window.selected_workspace, Some(w2));
+        assert!(!test.daemon.state().sessions.contains_key(&w1_tab));
+        assert_eq!(test.daemon.state().sessions.len(), 1);
+        assert!(
+            !running(w1_pid),
+            "W1's shell has ended when the close answers"
+        );
+    }
+
+    #[test]
+    fn criterion_6_tabs_step_and_select() {
+        let test = Test::new();
+        let first = test.tab("workspace.new");
+        let second = test.tab("tab.new-terminal");
+        let active = || {
+            let tree = test.tree();
+            let workspace = selected(&tree);
+            workspace.pane(workspace.focused_pane).unwrap().active_tab
+        };
+        assert_eq!(active(), second);
+
+        assert_eq!(test.ok("tab.next", json!({})), json!({}));
+        assert_eq!(active(), first);
+        assert_eq!(test.ok("tab.previous", json!({})), json!({}));
+        assert_eq!(active(), second);
+        assert_eq!(test.ok("tab.select", json!({"tab": first.0})), json!({}));
+        assert_eq!(active(), first);
+    }
+
+    /// The fifteen actions of this issue, each with args of the right
+    /// shape, and the errors they give on a tree with no workspace.
+    const ON_NO_WORKSPACE: [(&str, &str, &str); 17] = [
+        ("pane.split-right", "{}", "no workspace is selected"),
+        ("pane.split-down", "{}", "no workspace is selected"),
+        ("pane.focus", r#"{"pane": 999}"#, "no pane 999"),
+        ("pane.focus-next", "{}", "no workspace is selected"),
+        ("pane.focus-previous", "{}", "no workspace is selected"),
+        ("pane.zoom", "{}", "no workspace is selected"),
+        ("pane.equalize", "{}", "no workspace is selected"),
+        ("workspace.close", "{}", "no workspace is selected"),
+        (
+            "workspace.close",
+            r#"{"workspace": 999}"#,
+            "no workspace 999",
+        ),
+        (
+            "workspace.rename",
+            r#"{"title": "api"}"#,
+            "no workspace is selected",
+        ),
+        (
+            "workspace.select",
+            r#"{"workspace": 999}"#,
+            "no workspace 999",
+        ),
+        ("workspace.next", "{}", "no workspace is selected"),
+        ("workspace.previous", "{}", "no workspace is selected"),
+        ("tab.select", r#"{"tab": 999}"#, "no tab 999"),
+        ("tab.next", "{}", "no workspace is selected"),
+        ("tab.previous", "{}", "no workspace is selected"),
+        ("tab.close", "{}", "no workspace is selected"),
+    ];
+
+    /// Bad args, whatever the tree holds.
+    const BAD_ARGS: [(&str, &str, &str); 13] = [
+        ("pane.focus", "{}", "pane.focus needs arg pane"),
+        (
+            "workspace.select",
+            "{}",
+            "workspace.select needs arg workspace",
+        ),
+        ("tab.select", "{}", "tab.select needs arg tab"),
+        ("workspace.rename", "{}", "workspace.rename needs arg title"),
+        (
+            "pane.focus",
+            r#"{"pane": "1"}"#,
+            r#"arg pane of pane.focus is an id, a whole number, not "1""#,
+        ),
+        (
+            "workspace.select",
+            r#"{"workspace": -1}"#,
+            "arg workspace of workspace.select is an id, a whole number, not -1",
+        ),
+        (
+            "tab.select",
+            r#"{"tab": 1.5}"#,
+            "arg tab of tab.select is an id, a whole number, not 1.5",
+        ),
+        (
+            "workspace.close",
+            r#"{"workspace": null}"#,
+            "arg workspace of workspace.close is an id, a whole number, not null",
+        ),
+        (
+            "workspace.rename",
+            r#"{"title": 3}"#,
+            "arg title of workspace.rename is text, a string, not 3",
+        ),
+        ("pane.zoom", r#"{"pane": 1}"#, "pane.zoom has no arg pane"),
+        (
+            "pane.split-right",
+            r#"{"cwd": "/"}"#,
+            "pane.split-right has no arg cwd",
+        ),
+        ("tab.next", r#"{"tab": 1}"#, "tab.next has no arg tab"),
+        (
+            "workspace.next",
+            r#"{"workspace": 1}"#,
+            "workspace.next has no arg workspace",
+        ),
+    ];
+
+    /// Runs each request, which must fail with its error and leave the
+    /// tree, the sessions and every subscriber as they were.
+    fn each_fails(test: &Test, mailbox: &Mailbox, cases: &[(&str, &str, &str)]) {
+        let before = test.daemon.tree();
+        let sessions = test.daemon.state().sessions.len();
+        for &(action, args, expected) in cases {
+            let args: Value = serde_json::from_str(args).unwrap();
+            assert_eq!(
+                test.error(action, args.clone()),
+                expected,
+                "{action} {args}"
+            );
+            assert_eq!(
+                test.daemon.tree(),
+                before,
+                "{action} {args} changed the tree"
+            );
+            assert_eq!(sent(mailbox), None, "{action} {args} sent a tree");
+            assert_eq!(test.daemon.state().sessions.len(), sessions);
+        }
+    }
+
+    #[test]
+    fn a_bad_request_names_what_is_wrong_changes_nothing_and_sends_no_tree() {
+        let test = Test::new();
+        let mailbox = test.mailbox();
+        each_fails(&test, &mailbox, &ON_NO_WORKSPACE);
+        each_fails(&test, &mailbox, &BAD_ARGS);
+
+        let tab = test.tab("workspace.new");
+        test.ok("pane.split-right", json!({}));
+        let tree = test.tree();
+        let workspace = selected(&tree);
+        let (w, pane) = (workspace.id.0, workspace.focused_pane.0);
+        assert!(sent(&mailbox).is_some());
+        let unknown = [
+            ("pane.focus", json!({"pane": 999}), "no pane 999".to_owned()),
+            (
+                "pane.focus",
+                json!({"pane": tab.0}),
+                format!("no pane {}", tab.0),
+            ),
+            ("pane.focus", json!({"pane": w}), format!("no pane {w}")),
+            ("tab.select", json!({"tab": 999}), "no tab 999".to_owned()),
+            ("tab.select", json!({"tab": pane}), format!("no tab {pane}")),
+            ("tab.close", json!({"tab": 999}), "no tab 999".to_owned()),
+            (
+                "workspace.select",
+                json!({"workspace": 999}),
+                "no workspace 999".to_owned(),
+            ),
+            (
+                "workspace.select",
+                json!({"workspace": pane}),
+                format!("no workspace {pane}"),
+            ),
+            (
+                "workspace.close",
+                json!({"workspace": 999}),
+                "no workspace 999".to_owned(),
+            ),
+            (
+                "workspace.close",
+                json!({"workspace": tab.0}),
+                format!("no workspace {}", tab.0),
+            ),
+        ];
+        let unknown: Vec<_> = unknown
+            .iter()
+            .map(|(action, args, error)| (*action, args.to_string(), error.clone()))
+            .collect();
+        let unknown: Vec<_> = unknown
+            .iter()
+            .map(|(action, args, error)| (*action, args.as_str(), error.as_str()))
+            .collect();
+        each_fails(&test, &mailbox, &unknown);
+        each_fails(&test, &mailbox, &BAD_ARGS);
+    }
+
+    #[test]
+    fn a_shell_that_cannot_start_leaves_the_window_as_it_was() {
+        let mut test = Test::new();
+        test.tab("workspace.new");
+        test.tab("workspace.new");
+        test.ok("workspace.previous", json!({}));
+        test.ok("pane.zoom", json!({}));
+        let mailbox = test.mailbox();
+        let before = test.tree();
+        test.daemon.config.shell = test.dir.0.join("no-shell").display().to_string();
+
+        for action in [
+            "pane.split-right",
+            "pane.split-down",
+            "tab.new-terminal",
+            "workspace.new",
+        ] {
+            let err = test.error(action, json!({}));
+            assert!(err.starts_with("cannot start "), "{action}: {err}");
+            assert!(err.contains("no-shell"), "{action}: {err}");
+            assert_eq!(
+                test.tree().window,
+                before.window,
+                "{action} changed the window"
+            );
+            assert_eq!(sent(&mailbox), None, "{action} sent a tree");
+            assert_eq!(test.daemon.state().sessions.len(), 2);
+        }
+
+        test.daemon.config.shell = Config::default().shell;
+        let ok = test.ok("pane.split-right", json!({}));
+        let tree = test.tree();
+        let pane = ok["pane"].as_u64().unwrap();
+        assert!(
+            pane > before
+                .window
+                .workspaces
+                .iter()
+                .map(|w| w.id.0)
+                .max()
+                .unwrap(),
+            "ids spent by the failed opens are not reused"
+        );
+        assert_eq!(selected(&tree).focused_pane, PaneId(pane));
+        assert_eq!(selected(&tree).zoomed_pane, None);
+    }
+
+    /// A small fixed-seed generator: the same seed gives the same run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    fn ids(tree: &Tree) -> Vec<u64> {
+        let mut ids = vec![tree.window.id.0];
+        for workspace in &tree.window.workspaces {
+            ids.push(workspace.id.0);
+            for pane in &workspace.panes {
+                ids.push(pane.id.0);
+                ids.extend(pane.tabs.iter().map(|tab| tab.id.0));
+            }
+        }
+        ids
+    }
+
+    fn ratios(root: &SplitTree, out: &mut Vec<f32>) {
+        if let SplitTree::Split {
+            ratio, children, ..
+        } = root
+        {
+            out.push(*ratio);
+            children.iter().for_each(|child| ratios(child, out));
+        }
+    }
+
+    /// What every tree must hold, whatever ran before.
+    fn assert_whole(tree: &Tree, step: &str) {
+        let window = &tree.window;
+        match window.selected_workspace {
+            None => assert!(window.workspaces.is_empty(), "{step}: none selected"),
+            Some(id) => assert!(tree.workspace(id).is_some(), "{step}: selects {id:?}"),
+        }
+        let all = ids(tree);
+        let unique: HashSet<_> = all.iter().collect();
+        assert_eq!(unique.len(), all.len(), "{step}: an id twice in {all:?}");
+        for workspace in &window.workspaces {
+            let mut leaves = workspace.root.panes();
+            let mut panes: Vec<_> = workspace.panes.iter().map(|p| p.id).collect();
+            leaves.sort();
+            panes.sort();
+            assert!(!panes.is_empty(), "{step}: a workspace with no pane");
+            assert_eq!(
+                leaves, panes,
+                "{step}: the split tree's leaves are its panes"
+            );
+            assert!(
+                workspace.pane(workspace.focused_pane).is_some(),
+                "{step}: focus"
+            );
+            assert!(
+                workspace.zoomed_pane.is_none()
+                    || workspace.zoomed_pane == Some(workspace.focused_pane),
+                "{step}: zoomed {:?}, focused {:?}",
+                workspace.zoomed_pane,
+                workspace.focused_pane
+            );
+            for pane in &workspace.panes {
+                assert!(!pane.tabs.is_empty(), "{step}: pane {:?} empty", pane.id);
+                assert!(pane.tabs.iter().any(|tab| tab.id == pane.active_tab));
+            }
+            let mut found = Vec::new();
+            ratios(&workspace.root, &mut found);
+            assert_eq!(found.len() + 1, workspace.panes.len(), "{step}: splits");
+            assert!(found.iter().all(|&r| r == 0.5), "{step}: ratios {found:?}");
+        }
+    }
+
+    /// Runs `action` on a bare tree as `Daemon::request` does, with the
+    /// `Tree` method in place of starting or ending a shell.
+    fn run_on(tree: &mut Tree, action: &str, args: &Map<String, Value>) -> Result<(), String> {
+        let spec = actions::find(action).unwrap();
+        let args = Args::parse(spec, args)?;
+        let done = match action {
+            "workspace.new" => {
+                tree.workspace_new();
+                Ok(())
+            }
+            "workspace.close" => tree
+                .workspace_close(args.id("workspace").map(WorkspaceId))
+                .map(drop),
+            "pane.split-right" => tree.pane_split_right().map(drop),
+            "pane.split-down" => tree.pane_split_down().map(drop),
+            "tab.new-terminal" => tree.tab_new_terminal().map(drop),
+            "tab.close" => tree.tab_close(args.id("tab").map(TabId)).map(drop),
+            _ => change_layout(tree, action, &args).expect(action),
+        };
+        done.map_err(tree_error)
+    }
+
+    #[test]
+    fn any_sequence_of_actions_keeps_the_layout_whole() {
+        let daemon_actions: Vec<_> = actions::CATALOG
+            .iter()
+            .filter(|spec| spec.runs_in == RunsIn::Daemon)
+            .collect();
+        for seed in 1..=300u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut tree = Tree::new();
+            let mut ever: HashSet<u64> = ids(&tree).into_iter().collect();
+            for step in 0..200 {
+                let spec = daemon_actions[rng.below(daemon_actions.len())];
+                if spec.name == "workspace.new" && tree.window.workspaces.len() > 3 {
+                    continue;
+                }
+                let mut args = Map::new();
+                for arg in spec.args {
+                    if rng.below(4) == 0 {
+                        continue;
+                    }
+                    let value = match arg.kind {
+                        ArgKind::Text => json!(format!("title {step}")),
+                        ArgKind::Id => {
+                            let mut known: Vec<_> = ever.iter().copied().collect();
+                            known.sort();
+                            known.push(999);
+                            json!(known[rng.below(known.len())])
+                        }
+                    };
+                    args.insert(arg.name.to_owned(), value);
+                }
+                let what = format!("seed {seed} step {step}: {} {args:?}", spec.name);
+                let before = tree.clone();
+                let outcome = run_on(&mut tree, spec.name, &args);
+                if outcome.is_err() {
+                    assert_eq!(tree, before, "{what} failed and changed the tree");
+                }
+                assert_whole(&tree, &what);
+
+                let before_ids: HashSet<_> = ids(&before).into_iter().collect();
+                for id in ids(&tree) {
+                    assert!(
+                        before_ids.contains(&id) || !ever.contains(&id),
+                        "{what}: id {id} is used again"
+                    );
+                    ever.insert(id);
+                }
+                if outcome.is_ok()
+                    && let Some(id) = before.window.selected_workspace
+                    && let (Some(was), Some(now)) = (before.workspace(id), tree.workspace(id))
+                {
+                    let zoom = match spec.name {
+                        "pane.zoom" => Some(was.zoomed_pane.xor(Some(was.focused_pane))),
+                        "pane.split-right" | "pane.split-down" => Some(None),
+                        "pane.equalize" | "tab.next" | "tab.previous" | "tab.new-terminal"
+                        | "workspace.rename" => Some(was.zoomed_pane),
+                        _ => None,
+                    };
+                    if let Some(zoom) = zoom {
+                        assert_eq!(now.zoomed_pane, zoom, "{what}: the zoom");
+                    }
+                }
+            }
+        }
     }
 }

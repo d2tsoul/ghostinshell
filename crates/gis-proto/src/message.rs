@@ -60,12 +60,14 @@ pub enum DaemonMessage {
     },
     /// Followed by one frame holding the tab's visible screen.
     Screen { tab: u64 },
-    /// Followed by one frame holding the rows.
+    /// Followed by one frame holding the rows. `history` is how many rows
+    /// of scrollback the tab held when it answered.
     Rows {
         id: u64,
         tab: u64,
         from: u64,
         count: u64,
+        history: u64,
     },
     Exited {
         tab: u64,

@@ -507,3 +507,84 @@ fn a_query_behind_stuck_input_leaves_nothing_behind() {
     drop(clients);
     counts_return_to(gisd.pid(), before);
 }
+
+#[test]
+fn criterion_2_sizes_and_rows_are_held_to_1000() {
+    // Past this `gisd` is stopped at once: unbounded, it takes gigabytes.
+    const LIMIT: u64 = 64 << 20;
+    let mut gisd = Gisd::start("bounds");
+    let mut conn = gisd.connect();
+    let tab = gisd.new_tab(&mut conn);
+    conn.attach(tab);
+    conn.type_in(tab, "seq 1 1100; echo seq-$((1+1))-done\r");
+    conn.frames_until(tab, "seq-2-done", WAIT);
+
+    let pid = gisd.pid();
+    let before = resident_bytes(pid).unwrap();
+    let peak = Arc::new(AtomicU64::new(before));
+    let done = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (peak, done) = (Arc::clone(&peak), Arc::clone(&done));
+        thread::spawn(move || {
+            while !done.load(Ordering::Relaxed)
+                && let Some(bytes) = resident_bytes(pid)
+            {
+                peak.fetch_max(bytes, Ordering::Relaxed);
+                if bytes.saturating_sub(before) >= LIMIT {
+                    eprintln!("gisd grew {} MB; stopping it", (bytes - before) >> 20);
+                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+
+    conn.send(ClientMessage::Rows {
+        id: 900,
+        tab,
+        from: 0,
+        count: u64::MAX,
+    });
+    let deadline = Instant::now() + WAIT;
+    let (count, history) = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let (
+            _,
+            Incoming::Message(DaemonMessage::Rows {
+                id: 900,
+                count,
+                history,
+                ..
+            }),
+        ) = conn.next(left, "rows")
+        {
+            break (count, history);
+        }
+    };
+    assert_eq!(count, 1000, "history {history}");
+
+    for (asked, size) in [(u16::MAX, "1000x1000"), (0, "1x1"), (u16::MAX, "1000x1000")] {
+        conn.send(ClientMessage::Attach {
+            tab,
+            cols: asked,
+            rows: asked,
+        });
+        conn.send(ClientMessage::Resize {
+            tab,
+            cols: asked,
+            rows: asked,
+        });
+        conn.type_in(tab, "echo s-$(stty size | tr ' ' x)-e\r");
+        conn.frames_until(tab, &format!("s-{size}-e"), WAIT);
+    }
+
+    done.store(true, Ordering::Relaxed);
+    sampler.join().unwrap();
+    let grew = peak.load(Ordering::Relaxed).saturating_sub(before);
+    assert!(
+        grew < LIMIT,
+        "gisd grew {} MB at 65,535 by 65,535",
+        grew >> 20
+    );
+}

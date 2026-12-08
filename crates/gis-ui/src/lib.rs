@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod fake_daemon;
+mod hotkeys;
 mod reader;
 mod root_view;
 mod startup;
