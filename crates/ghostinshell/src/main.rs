@@ -1,7 +1,7 @@
 mod daemon;
 
 use gis_ui::RootView;
-use gpui_kit::{AppContext, WindowOptions};
+use gpui_kit::AppContext;
 
 fn main() {
     let config = gis_ui::startup_config();
@@ -23,8 +23,7 @@ fn main() {
     }
 
     gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        let window = gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+        let window = gis_ui::open_app_window(None, cx, |_, cx| {
             cx.new(|cx| match connected {
                 Ok((writer, tab, inbox)) => RootView::new(config, writer, tab, inbox, cx),
                 Err(error) => RootView::failed(config, error),
