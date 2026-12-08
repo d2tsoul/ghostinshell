@@ -1,4 +1,7 @@
+use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 
 use libghostty_vt::effect::OnPtyWrite;
 use libghostty_vt::error::Error;
@@ -76,6 +79,13 @@ impl Terminal {
         Ok(usage.primary.resident_bytes + usage.alternate.resident_bytes)
     }
 
+    /// The working directory the shell last reported with OSC 7, none when
+    /// it has reported none, cleared it, or sent something that names no
+    /// absolute path.
+    pub fn pwd(&self) -> Option<PathBuf> {
+        path_of(self.inner.pwd().ok()?)
+    }
+
     pub fn history_len(&self) -> Result<usize, Error> {
         self.inner.scrollback_rows()
     }
@@ -117,6 +127,39 @@ impl Terminal {
     }
 }
 
+/// The path a reported working directory names: a `file://` URL's path with
+/// its host dropped and its escapes decoded, or an absolute path as it is, as
+/// OSC 9;9 and OSC 1337 send it. A path is bytes, so it need not be UTF-8.
+fn path_of(reported: &[u8]) -> Option<PathBuf> {
+    let path = match reported.split_at_checked(7) {
+        Some((scheme, url)) if scheme.eq_ignore_ascii_case(b"file://") => {
+            let host_end = url.iter().position(|&b| b == b'/')?;
+            percent_decode(&url[host_end..])
+        }
+        _ => reported.to_vec(),
+    };
+    (path.starts_with(b"/") && !path.contains(&0)).then(|| PathBuf::from(OsString::from_vec(path)))
+}
+
+/// Decodes each `%` and two hex digits; a `%` without them stays as it is.
+fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&byte, after)) = rest.split_first() {
+        if let [b'%', high, low, ..] = *rest
+            && let (Some(high), Some(low)) = (hex(high), hex(low))
+        {
+            decoded.push((high * 16 + low) as u8);
+            rest = &rest[3..];
+        } else {
+            decoded.push(byte);
+            rest = after;
+        }
+    }
+    decoded
+}
+
 #[cfg(test)]
 mod tests {
     use super::Terminal;
@@ -127,6 +170,9 @@ mod tests {
     use libghostty_vt::screen::Screen;
     use libghostty_vt::selection::Selection;
     use libghostty_vt::style::StyleColor;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
     const LIMIT: usize = 10_485_760;
 
@@ -247,6 +293,50 @@ mod tests {
         assert_eq!(visible_lines(&replayed)[..2], ["", "alt"]);
         assert_eq!(replayed.screen_bytes().unwrap(), bytes);
         assert_eq!(cursor(&replayed), cursor(&terminal));
+    }
+
+    #[test]
+    fn pwd_is_the_path_of_the_last_osc_7() {
+        let cases: &[(&[u8], Option<&[u8]>)] = &[
+            (b"file://localhost/tmp/gis%20osc", Some(b"/tmp/gis osc")),
+            (b"file:///tmp/no-host", Some(b"/tmp/no-host")),
+            (b"FILE://Host/tmp/upper", Some(b"/tmp/upper")),
+            (b"file://h/a%2fb%2F", Some(b"/a/b/")),
+            (b"file://h/tmp/100%", Some(b"/tmp/100%")),
+            (b"file://h/tmp/%4", Some(b"/tmp/%4")),
+            (b"file://h/tmp/%zz%+f", Some(b"/tmp/%zz%+f")),
+            (b"file://h/tmp/a#b?c", Some(b"/tmp/a#b?c")),
+            (b"file://h/tmp/caf%FF", Some(b"/tmp/caf\xff")),
+            (b"file://h/tmp/caf\xc3\xa9", Some(b"/tmp/caf\xc3\xa9")),
+            (b"/bare/path%20kept", Some(b"/bare/path%20kept")),
+            (b"file://h/tmp/nul%00", None),
+            (b"file://localhost", None),
+            (b"file:/tmp", None),
+            (b"kitty-shell-cwd://h/tmp", None),
+            (b"http://h/tmp", None),
+            (b"relative/path", None),
+        ];
+        for &(reported, expected) in cases {
+            let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+            terminal.write(&[b"\x1b]7;", reported, b"\x07"].concat());
+            let expected = expected.map(|path| PathBuf::from(OsStr::from_bytes(path)));
+            assert_eq!(
+                terminal.pwd(),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(reported)
+            );
+        }
+    }
+
+    #[test]
+    fn pwd_is_none_until_reported_and_after_an_empty_osc_7() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        assert_eq!(terminal.pwd(), None);
+        terminal.write(b"\x1b]7;file://h/tmp\x1b\\");
+        assert_eq!(terminal.pwd().as_deref(), Some(Path::new("/tmp")));
+        terminal.write(b"\x1b]7;\x07");
+        assert_eq!(terminal.pwd(), None);
     }
 
     #[test]

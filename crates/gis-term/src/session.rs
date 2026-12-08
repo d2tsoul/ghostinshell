@@ -2,12 +2,13 @@ use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::Terminal;
+use crate::process_cwd::process_cwd;
 use crate::pty::{self, Pty};
 
 /// What a session's reader thread sends: every `Output`, then `Exited` once.
@@ -87,6 +88,18 @@ impl Session {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// The working directory: the shell's last OSC 7, else that of the job
+    /// in the foreground, else the shell's own.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        if let Some(path) = lock(&self.terminal).pwd() {
+            return Some(path);
+        }
+        let foreground = lock(&self.pty).foreground_pid();
+        foreground
+            .and_then(process_cwd)
+            .or_else(|| process_cwd(self.pid))
     }
 
     /// The program's exit code once it has exited and been reaped.
@@ -180,7 +193,7 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::{Session, SessionEvent};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
     use std::time::{Duration, Instant};
@@ -252,6 +265,80 @@ mod tests {
                 .starts_with('\r')
                 .then(|| rest[..digits].parse().ok())?
         })
+    }
+
+    /// Polls `cwd` until it is `expected`, for at most 5 seconds, and returns
+    /// the output read meanwhile.
+    fn wait_for_cwd(session: &Session, events: &Receiver<SessionEvent>, expected: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = Vec::new();
+        loop {
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    SessionEvent::Output(bytes) => output.extend(bytes),
+                    SessionEvent::Exited(status) => panic!("exited with {status}"),
+                }
+            }
+            let cwd = session.cwd();
+            if cwd.as_deref() == Some(Path::new(expected)) {
+                return String::from_utf8_lossy(&output).into_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cwd is {cwd:?}, not {expected:?}, after 5 s: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cwd_is_the_path_of_the_last_osc_7() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session
+            .write_input(b"printf '\\e]7;file://localhost/tmp/gis%%20osc\\a'\r")
+            .unwrap();
+        wait_for_cwd(&session, &events, "/tmp/gis osc");
+    }
+
+    #[test]
+    fn cwd_without_osc_7_is_the_shells_directory() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"cd /usr\r").unwrap();
+        wait_for_cwd(&session, &events, "/usr");
+        assert_eq!(session.terminal().pwd(), None, "the shell sent an OSC 7");
+    }
+
+    #[test]
+    fn cwd_is_the_foreground_jobs_directory_while_it_runs() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"cd /usr\r").unwrap();
+        wait_for_cwd(&session, &events, "/usr");
+
+        session
+            .write_input(b"(cd /usr/bin && exec sleep 3); echo $((1+2))-ended\r")
+            .unwrap();
+        let output = wait_for_cwd(&session, &events, "/usr/bin");
+        assert!(!output.contains("3-ended"), "{output:?}");
+        read_until_contains(&events, "3-ended");
+        assert_eq!(session.cwd().as_deref(), Some(Path::new("/usr")));
+    }
+
+    #[test]
+    fn cwd_after_an_empty_osc_7_is_the_shells_directory() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session
+            .write_input(b"printf '\\e]7;file://localhost/tmp\\a'\r")
+            .unwrap();
+        wait_for_cwd(&session, &events, "/tmp");
+        session
+            .write_input(b"cd /usr; printf '\\e]7;\\a'\r")
+            .unwrap();
+        wait_for_cwd(&session, &events, "/usr");
     }
 
     #[test]
