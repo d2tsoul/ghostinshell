@@ -181,6 +181,7 @@ impl Reader {
         }
         match &item {
             FromDaemon::Output(frame) => {
+                plant_leak(frame.bytes.len());
                 if self.lagging.contains(&frame.tab) {
                     return true;
                 }
@@ -251,5 +252,17 @@ impl ReaderWatch {
 
     pub(crate) fn ended(&self) -> bool {
         lock(&self.0).ended
+    }
+}
+
+/// Throwaway (investigator, GHO-56): keeps 64 KiB, written, for every 8 MiB
+/// of output, so 8 MiB per GiB.
+fn plant_leak(len: usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static PENDING: AtomicUsize = AtomicUsize::new(0);
+    let mut pending = PENDING.fetch_add(len, Ordering::Relaxed) + len;
+    while pending >= 128 * 64 * 1024 {
+        pending = PENDING.fetch_sub(128 * 64 * 1024, Ordering::Relaxed) - 128 * 64 * 1024;
+        std::mem::forget(std::hint::black_box(vec![1u8; 64 * 1024]));
     }
 }
