@@ -293,6 +293,32 @@ impl Tree {
         Ok(())
     }
 
+    /// Sets a tab's title; true when that changed it.
+    pub fn set_tab_title(&mut self, tab: TabId, title: &str) -> Result<bool, TreeError> {
+        let (w, p, t) = self.find_tab(tab)?;
+        let slot = &mut self.window.workspaces[w].panes[p].tabs[t].title;
+        let changed = slot != title;
+        if changed {
+            title.clone_into(slot);
+        }
+        Ok(changed)
+    }
+
+    /// Sets a workspace's directory and branch; true when that changed them.
+    pub fn set_directory(
+        &mut self,
+        workspace: WorkspaceId,
+        directory: Option<String>,
+        branch: Option<String>,
+    ) -> Result<bool, TreeError> {
+        let w = self.workspace_index(workspace)?;
+        let workspace = &mut self.window.workspaces[w];
+        let changed = (&workspace.directory, &workspace.branch) != (&directory, &branch);
+        workspace.directory = directory;
+        workspace.branch = branch;
+        Ok(changed)
+    }
+
     fn next_id(&mut self) -> u64 {
         self.last_id += 1;
         self.last_id
@@ -883,6 +909,39 @@ mod tests {
         assert!(json.contains(r#""directory":null"#), "{json}");
         assert!(json.contains(r#""branch":null"#), "{json}");
         assert_eq!(serde_json::from_str::<Tree>(&json).unwrap(), tree);
+    }
+
+    #[test]
+    fn criterion_3_setting_a_value_reports_whether_it_changed() {
+        let mut tree = Tree::new();
+        let (workspace, _, tab) = tree.workspace_new();
+        let usr = || Some("/usr".to_owned());
+
+        assert_eq!(tree.set_directory(workspace, usr(), None), Ok(true));
+        assert_eq!(tree.set_directory(workspace, usr(), None), Ok(false));
+        let set = tree.workspace(workspace).unwrap();
+        assert_eq!(
+            (set.directory.as_deref(), set.branch.as_deref()),
+            (Some("/usr"), None)
+        );
+        assert_eq!(
+            tree.set_directory(workspace, usr(), Some("main".to_owned())),
+            Ok(true)
+        );
+
+        assert_eq!(tree.set_tab_title(tab, "vim"), Ok(true));
+        assert_eq!(tree.set_tab_title(tab, "vim"), Ok(false));
+        assert_eq!(tree.window.workspaces[0].panes[0].tabs[0].title, "vim");
+
+        let before = tree.clone();
+        let unknown = tree.set_tab_title(TabId(999), "x").unwrap_err();
+        assert_eq!(unknown, TreeError::Tab(TabId(999)));
+        assert_eq!(unknown.to_string(), "no tab 999");
+        let unknown = tree
+            .set_directory(WorkspaceId(999), None, None)
+            .unwrap_err();
+        assert_eq!(unknown.to_string(), "no workspace 999");
+        assert_eq!(tree, before);
     }
 
     #[test]

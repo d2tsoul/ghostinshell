@@ -2316,6 +2316,7 @@ version = "0.1.0"
 dependencies = [
  "gis-config",
  "gis-core",
+ "gis-git",
  "gis-proto",
  "gis-term",
  "libc",
