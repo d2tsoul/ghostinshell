@@ -1,3 +1,4 @@
+mod daemon;
 mod server;
 
 use std::fs::{self, DirBuilder, Permissions};
@@ -6,12 +7,18 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use gis_config::Config;
+
+use crate::daemon::Daemon;
 
 fn main() -> ExitCode {
     let path = gis_proto::socket_path();
+    let daemon = Arc::new(Daemon::new(&path, Config::default()));
     match bind(&path) {
         Ok(listener) => {
-            server::run(listener);
+            server::run(listener, daemon);
             ExitCode::SUCCESS
         }
         Err(message) => {

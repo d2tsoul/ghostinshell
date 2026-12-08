@@ -1,0 +1,411 @@
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use gis_config::Config;
+use gis_core::actions::{self, ActionSpec, ArgKind, RunsIn};
+use gis_core::tree::{PaneId, TabId, Tree, TreeError, WorkspaceId};
+use gis_term::{Session, SessionEvent};
+use serde_json::{Map, Value, json};
+
+/// The size a shell starts at, until a client attaches and resizes it.
+const COLS: u16 = 80;
+const ROWS: u16 = 24;
+
+/// The live tree and one `Session` per terminal tab, shared by every connection.
+pub struct Daemon {
+    config: Config,
+    /// Where a tab starts when no focused terminal names a directory.
+    home: PathBuf,
+    /// Variables every shell gets on top of gisd's own and its tab's ids.
+    env: Vec<(OsString, OsString)>,
+    state: Mutex<State>,
+}
+
+struct State {
+    tree: Tree,
+    sessions: HashMap<TabId, Session>,
+}
+
+impl Daemon {
+    pub fn new(socket: &Path, config: Config) -> Daemon {
+        Daemon {
+            config,
+            home: std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from),
+            env: vec![("GIS_SOCKET".into(), socket.into())],
+            state: Mutex::new(State {
+                tree: Tree::new(),
+                sessions: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn tree(&self) -> Value {
+        serde_json::to_value(&self.state().tree).expect("a tree has only string keys")
+    }
+
+    /// Runs one action of the catalog and gives its `ok`, or an error that
+    /// names the bad action, arg or tab.
+    pub fn request(&self, action: &str, args: &Map<String, Value>) -> Result<Value, String> {
+        let spec = actions::find(action).ok_or_else(|| format!("no action {action}"))?;
+        if spec.runs_in == RunsIn::App {
+            return Err(format!("{action} runs in the app, not in gisd"));
+        }
+        let args = Args::parse(spec, args)?;
+        let mut closed = Vec::new();
+        let mut state = self.state();
+        let result = match spec.name {
+            "workspace.new" => self.workspace_new(&mut state),
+            "tab.new-terminal" => self.tab_new_terminal(&mut state),
+            "tab.close" => state.tab_close(args.id("tab").map(TabId), &mut closed),
+            _ => Err(format!("gisd cannot run {action} yet")),
+        };
+        // A closing shell has a grace period to end; only this request waits for it.
+        drop(state);
+        drop(closed);
+        result
+    }
+
+    fn workspace_new(&self, state: &mut State) -> Result<Value, String> {
+        let (workspace, pane, tab) = state.tree.workspace_new();
+        self.start_shell(state, (workspace, pane, tab), &self.home)?;
+        Ok(json!({"workspace": workspace.0, "pane": pane.0, "tab": tab.0}))
+    }
+
+    fn tab_new_terminal(&self, state: &mut State) -> Result<Value, String> {
+        let (workspace, pane, active) =
+            focused(&state.tree).ok_or_else(|| tree_error(TreeError::NoWorkspace))?;
+        let cwd = state
+            .sessions
+            .get(&active)
+            .and_then(Session::cwd)
+            .unwrap_or_else(|| self.home.clone());
+        let tab = state.tree.tab_new_terminal().map_err(tree_error)?;
+        self.start_shell(state, (workspace, pane, tab), &cwd)?;
+        Ok(json!({"tab": tab.0}))
+    }
+
+    /// Starts the shell of a tab just added to the tree, or takes the tab out again.
+    fn start_shell(
+        &self,
+        state: &mut State,
+        (workspace, pane, tab): (WorkspaceId, PaneId, TabId),
+        cwd: &Path,
+    ) -> Result<(), String> {
+        let ids = [
+            ("GIS_WORKSPACE_ID", workspace.0),
+            ("GIS_PANE_ID", pane.0),
+            ("GIS_TAB_ID", tab.0),
+        ]
+        .map(|(name, id)| (OsString::from(name), OsString::from(id.to_string())));
+        let env: Vec<_> = self.env.iter().cloned().chain(ids).collect();
+        let config = &self.config;
+        let started = Session::spawn(
+            &config.shell,
+            &config.shell_args,
+            cwd,
+            &env,
+            COLS,
+            ROWS,
+            config.scrollback_limit,
+        )
+        .and_then(|(session, events)| drain(tab, events).map(|()| session));
+        match started {
+            Ok(session) => {
+                state
+                    .tree
+                    .set_pid(tab, session.pid())
+                    .expect("the tab was just added");
+                state.sessions.insert(tab, session);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = state.tree.tab_close(Some(tab));
+                Err(format!("cannot start {}: {err}", config.shell))
+            }
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    /// Closes the tab, and its pane and workspace when last, handing their
+    /// sessions to `closed` to drop.
+    fn tab_close(
+        &mut self,
+        tab: Option<TabId>,
+        closed: &mut Vec<Session>,
+    ) -> Result<Value, String> {
+        let tabs = self.tree.tab_close(tab).map_err(tree_error)?;
+        closed.extend(tabs.iter().filter_map(|tab| self.sessions.remove(tab)));
+        Ok(json!({}))
+    }
+}
+
+/// The selected workspace, its focused pane and that pane's active tab.
+fn focused(tree: &Tree) -> Option<(WorkspaceId, PaneId, TabId)> {
+    let workspace = tree.workspace(tree.window.selected_workspace?)?;
+    let pane = workspace.pane(workspace.focused_pane)?;
+    Some((workspace.id, pane.id, pane.active_tab))
+}
+
+fn tree_error(err: TreeError) -> String {
+    err.to_string()
+}
+
+/// Reads every event of a session as it comes, so no output queues in gisd.
+/// The thread ends when the session's reader hangs up.
+fn drain(tab: TabId, events: Receiver<SessionEvent>) -> io::Result<()> {
+    thread::Builder::new()
+        .name(format!("gisd-tab-{}", tab.0))
+        .spawn(move || for _ in events {})
+        .map(drop)
+}
+
+/// An action's `args`, checked against its `ArgSpec`s: each name is one of
+/// them, each required one is there, ids are whole numbers and text is a string.
+struct Args<'a>(&'a Map<String, Value>);
+
+impl<'a> Args<'a> {
+    fn parse(spec: &ActionSpec, args: &'a Map<String, Value>) -> Result<Args<'a>, String> {
+        let action = spec.name;
+        for (name, value) in args {
+            let arg = spec
+                .args
+                .iter()
+                .find(|arg| arg.name == name)
+                .ok_or_else(|| format!("{action} has no arg {name}"))?;
+            let (fits, kind) = match arg.kind {
+                ArgKind::Id => (value.is_u64(), "an id, a whole number"),
+                ArgKind::Text => (value.is_string(), "text, a string"),
+            };
+            if !fits {
+                return Err(format!("arg {name} of {action} is {kind}, not {value}"));
+            }
+        }
+        match spec
+            .args
+            .iter()
+            .find(|arg| arg.required && !args.contains_key(arg.name))
+        {
+            Some(arg) => Err(format!("{action} needs arg {}", arg.name)),
+            None => Ok(Args(args)),
+        }
+    }
+
+    fn id(&self, name: &str) -> Option<u64> {
+        self.0.get(name).and_then(Value::as_u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A new empty folder, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "gisd-daemon-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A daemon whose shells start in an empty folder that is also their
+    /// `HOME` and `ZDOTDIR`. Fields drop in order: the shells end first.
+    struct Test {
+        daemon: Daemon,
+        dir: TempDir,
+    }
+
+    impl Test {
+        fn new() -> Test {
+            let dir = TempDir::new();
+            let mut daemon = Daemon::new(&dir.0.join("gisd.sock"), Config::default());
+            daemon.home = dir.0.clone();
+            for name in ["HOME", "ZDOTDIR"] {
+                daemon.env.push((name.into(), dir.0.clone().into()));
+            }
+            Test { daemon, dir }
+        }
+
+        fn ok(&self, action: &str, args: Value) -> Value {
+            self.daemon
+                .request(action, args.as_object().unwrap())
+                .unwrap_or_else(|err| panic!("{action} {args}: {err}"))
+        }
+
+        fn error(&self, action: &str, args: Value) -> String {
+            match self.daemon.request(action, args.as_object().unwrap()) {
+                Ok(ok) => panic!("{action} {args} gave ok {ok}"),
+                Err(err) => err,
+            }
+        }
+
+        fn tab(&self, action: &str) -> TabId {
+            TabId(self.ok(action, json!({}))["tab"].as_u64().unwrap())
+        }
+
+        fn pid(&self, tab: TabId) -> u32 {
+            self.daemon.state().sessions[&tab].pid()
+        }
+
+        fn cwd(&self, tab: TabId) -> Option<PathBuf> {
+            self.daemon.state().sessions[&tab].cwd()
+        }
+    }
+
+    fn running(pid: u32) -> bool {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    fn wait_for(within: Duration, what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + within;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}: not after {within:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_shell_holds_its_tabs_ids_and_the_socket() {
+        let test = Test::new();
+        test.ok("workspace.new", json!({}));
+        let state = test.daemon.state();
+        let workspace = &state.tree.window.workspaces[0];
+        let pane = &workspace.panes[0];
+        let tab = pane.tabs[0].id;
+        let expected = format!(
+            "{} {} {} {}",
+            workspace.id.0,
+            pane.id.0,
+            tab.0,
+            test.dir.0.join("gisd.sock").display()
+        );
+
+        let session = &state.sessions[&tab];
+        // Wide enough that the temporary socket path does not wrap.
+        session.resize(240, 24).unwrap();
+        session
+            .write_input(b"echo $GIS_WORKSPACE_ID $GIS_PANE_ID $GIS_TAB_ID $GIS_SOCKET\r")
+            .unwrap();
+        let screen =
+            || String::from_utf8_lossy(&session.terminal().screen_bytes().unwrap()).into_owned();
+        wait_for(
+            Duration::from_secs(10),
+            &format!("the screen shows {expected:?}"),
+            || screen().contains(&expected),
+        );
+    }
+
+    #[test]
+    fn a_new_tab_starts_in_the_focused_terminals_directory() {
+        let test = Test::new();
+        let first = test.tab("workspace.new");
+        test.daemon.state().sessions[&first]
+            .write_input(b"cd /private/tmp\r")
+            .unwrap();
+        let tmp = Some(PathBuf::from("/private/tmp"));
+        wait_for(
+            Duration::from_secs(10),
+            "the first shell is in /private/tmp",
+            || test.cwd(first) == tmp,
+        );
+
+        let second = test.tab("tab.new-terminal");
+        let tree = test.daemon.state().tree.clone();
+        let workspace = &tree.window.workspaces[0];
+        let pane = workspace.pane(workspace.focused_pane).unwrap();
+        let tabs: Vec<_> = pane.tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(tabs, [first, second]);
+        assert_eq!(pane.active_tab, second);
+        let pid = test.pid(second);
+        assert_ne!(pid, test.pid(first));
+        assert!(running(pid), "the second shell runs");
+        assert_eq!(
+            pane.tabs[1].kind,
+            gis_core::tree::TabKind::Terminal { pid: Some(pid) }
+        );
+        wait_for(
+            Duration::from_secs(10),
+            "the second shell is in /private/tmp",
+            || test.cwd(second) == tmp,
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_ends_its_shell() {
+        let test = Test::new();
+        let first = test.tab("workspace.new");
+        let second = test.tab("tab.new-terminal");
+        let (first_pid, second_pid) = (test.pid(first), test.pid(second));
+
+        assert_eq!(test.ok("tab.close", json!({"tab": first.0})), json!({}));
+        let tabs: Vec<_> = {
+            let state = test.daemon.state();
+            let workspaces = &state.tree.window.workspaces;
+            assert_eq!(workspaces.len(), 1);
+            assert_eq!(workspaces[0].panes.len(), 1);
+            workspaces[0].panes[0]
+                .tabs
+                .iter()
+                .map(|tab| tab.id)
+                .collect()
+        };
+        assert_eq!(tabs, [second]);
+        wait_for(Duration::from_secs(2), "the first shell exits", || {
+            !running(first_pid)
+        });
+        assert!(running(second_pid), "the second shell still runs");
+
+        assert_eq!(test.ok("tab.close", json!({})), json!({}));
+        assert!(test.daemon.state().tree.window.workspaces.is_empty());
+        wait_for(Duration::from_secs(2), "the second shell exits", || {
+            !running(second_pid)
+        });
+    }
+
+    #[test]
+    fn a_bad_tab_close_names_what_is_wrong_and_changes_nothing() {
+        let test = Test::new();
+        let tab = test.tab("workspace.new");
+        let pid = test.pid(tab);
+        let before = test.daemon.tree();
+
+        let unknown = test.error("tab.close", json!({"tab": 999}));
+        assert!(unknown.contains("tab 999"), "{unknown}");
+        let kind = test.error("tab.close", json!({"tab": "1"}));
+        assert!(
+            kind.contains("arg tab") && kind.contains("an id") && kind.contains("\"1\""),
+            "{kind}"
+        );
+        let extra = test.error("tab.close", json!({"pane": 1}));
+        assert!(extra.contains("no arg pane"), "{extra}");
+
+        assert_eq!(test.daemon.tree(), before);
+        assert_eq!(test.daemon.state().sessions.len(), 1);
+        assert!(running(pid), "the shell still runs");
+    }
+}
