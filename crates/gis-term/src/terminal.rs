@@ -1,3 +1,6 @@
+use std::io::Write;
+
+use libghostty_vt::effect::OnPtyWrite;
 use libghostty_vt::error::Error;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::point::{Coordinate, Point};
@@ -10,10 +13,23 @@ pub struct Terminal {
 
 // SAFETY: a libghostty-vt terminal has no thread affinity: the library starts
 // no threads and runs every callback on the calling thread (libghostty-rs book,
-// "Threads"). This one installs no effect handler (one added later must be
-// `Send` itself), and its default allocator may be called from any thread. `Terminal`
-// stays `!Sync`, so it moves between threads but is never shared.
+// "Threads"). The only effect handler it ever holds is the `PtyWriter` that
+// `set_pty_writer` registers, and that signature requires the writer inside to
+// be `Send`, so the boxed handler moves with the terminal soundly. Its default
+// allocator may be called from any thread. `Terminal` stays `!Sync`, so it
+// moves between threads but is never shared.
 unsafe impl Send for Terminal {}
+
+/// Where the terminal writes its answers to queries, such as the cursor
+/// position report.
+struct PtyWriter<W>(W);
+
+impl<W: Write + Send + 'static> OnPtyWrite for PtyWriter<W> {
+    fn on_pty_write<'t>(&mut self, _terminal: &'t libghostty_vt::Terminal<'_>, data: &'t [u8]) {
+        // The shell is gone when this fails, and the session reports that.
+        let _ = self.0.write_all(data);
+    }
+}
 
 impl Terminal {
     pub fn new(cols: u16, rows: u16, scrollback_limit: usize) -> Result<Self, Error> {
@@ -24,6 +40,14 @@ impl Terminal {
 
     pub fn write(&mut self, bytes: &[u8]) {
         self.inner.vt_write(bytes);
+    }
+
+    /// Sends the terminal's answers to queries to `writer`, the PTY's input.
+    pub fn set_pty_writer(&mut self, writer: impl Write + Send + 'static) -> Result<(), Error> {
+        self.inner
+            .register_effects(PtyWriter(writer))?
+            .with_on_pty_write()?;
+        Ok(())
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {

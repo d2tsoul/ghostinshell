@@ -1,5 +1,9 @@
+mod pty;
+mod session;
 mod terminal;
 
+pub use pty::Pty;
+pub use session::{Session, SessionEvent};
 pub use terminal::Terminal;
 
 #[cfg(test)]
