@@ -1,6 +1,8 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::os::fd::RawFd;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -54,6 +56,13 @@ impl Pty {
         self.pid
     }
 
+    /// The master's descriptor, for `poll`; valid while this `Pty` lives.
+    pub fn master_fd(&self) -> io::Result<RawFd> {
+        self.master
+            .as_raw_fd()
+            .ok_or_else(|| io::Error::other("the master has no descriptor"))
+    }
+
     pub fn reader(&self) -> io::Result<Box<dyn Read + Send>> {
         self.master.try_clone_reader().map_err(io::Error::other)
     }
@@ -73,11 +82,12 @@ impl Pty {
         self.exit_status
     }
 
-    /// Sends SIGHUP to the child unless it has been reaped, so the pid is
-    /// still the child's.
-    pub fn hang_up(&self) {
+    /// Sends `signal` to the child unless it has been reaped, so the pid is
+    /// still the child's: reaping happens only under the lock that holds
+    /// this `Pty`.
+    pub fn signal(&self, signal: libc::c_int) {
         if self.exit_status.is_none() {
-            unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGHUP) };
+            unsafe { libc::kill(self.pid as libc::pid_t, signal) };
         }
     }
 
@@ -90,13 +100,55 @@ impl Pty {
 }
 
 /// A `Pty` dropped before its child was reaped, as when `Session::spawn`
-/// fails after starting it, hangs up on the child and reaps it.
+/// fails after starting it, ends the child and reaps it.
 impl Drop for Pty {
     fn drop(&mut self) {
         if self.exit_status.is_none() {
-            self.hang_up();
+            end(self.pid, |signal| self.signal(signal));
             let _ = self.child.wait();
         }
+    }
+}
+
+/// How long a program has to end itself after SIGHUP before SIGKILL.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// Ends child `pid` within `GRACE` and a little, leaving it to be reaped.
+/// SIGHUP first, so a shell can hang up its jobs and save its history; a
+/// program can ignore SIGHUP but not SIGKILL. `signal` sends one signal
+/// while the pid is still the child's.
+pub(crate) fn end(pid: u32, signal: impl Fn(libc::c_int)) {
+    signal(libc::SIGHUP);
+    if !exited_within(pid, GRACE) {
+        signal(libc::SIGKILL);
+    }
+}
+
+/// Whether child `pid` exits within `limit`, leaving it to be reaped. A
+/// child already reaped counts as exited.
+fn exited_within(pid: u32, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        let exited = match result {
+            0 => (unsafe { info.si_pid() }) != 0,
+            _ => io::Error::last_os_error().kind() != io::ErrorKind::Interrupted,
+        };
+        if exited {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

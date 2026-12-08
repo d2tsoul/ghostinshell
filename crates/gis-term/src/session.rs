@@ -1,5 +1,7 @@
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,6 +25,8 @@ pub struct Session {
     terminal: Arc<Mutex<Terminal>>,
     input: PtyInput,
     reader: Option<JoinHandle<()>>,
+    /// Dropped to stop the reader, which polls the other end.
+    stop: Option<UnixStream>,
     pid: u32,
 }
 
@@ -44,6 +48,8 @@ impl Session {
             .set_pty_writer(input.clone())
             .map_err(io::Error::other)?;
         let output = pty.reader()?;
+        let master = pty.master_fd()?;
+        let (stop, stopped) = UnixStream::pair()?;
 
         let pty = Arc::new(Mutex::new(pty));
         let terminal = Arc::new(Mutex::new(terminal));
@@ -53,13 +59,16 @@ impl Session {
             let terminal = Arc::clone(&terminal);
             thread::Builder::new()
                 .name(format!("gis-term-reader-{pid}"))
-                .spawn(move || read_until_exit(output, pid, &terminal, &pty, &events))?
+                .spawn(move || {
+                    read_until_exit(output, master, &stopped, pid, &terminal, &pty, &events)
+                })?
         };
         let session = Self {
             pty,
             terminal,
             input,
             reader: Some(reader),
+            stop: Some(stop),
             pid,
         };
         Ok((session, receiver))
@@ -95,7 +104,11 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        lock(&self.pty).hang_up();
+        pty::end(self.pid, |signal| lock(&self.pty).signal(signal));
+        // The child has exited or been killed, but a process it started can
+        // still hold the PTY open, so the reader may never see the end of
+        // its output. Waking it ends its read; it then reaps the child.
+        drop(self.stop.take());
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -117,15 +130,33 @@ impl Write for PtyInput {
     }
 }
 
+/// Reads `output` into the terminal until it ends or `stop`'s other end is
+/// dropped, then reaps the child.
 fn read_until_exit(
     mut output: Box<dyn Read + Send>,
+    master: RawFd,
+    stop: &UnixStream,
     pid: u32,
     terminal: &Mutex<Terminal>,
     pty: &Mutex<Pty>,
     events: &Sender<SessionEvent>,
 ) {
     let mut buffer = vec![0; 65_536];
+    let mut fds = [master, stop.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
     loop {
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents != 0 {
+            break;
+        }
         match output.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
@@ -297,13 +328,44 @@ mod tests {
             .write_input(b"nohup sleep 60 &\recho bg=$!\r")
             .unwrap();
         let output = read_until(&events, |text| number_after(text, "bg=").is_some());
-        let background = number_after(&output, "bg=").unwrap();
+        let _background = KillOnDrop(number_after(&output, "bg=").unwrap());
         session
             .write_input(b"echo $((1+1))-sleeping; sleep 60\r")
             .unwrap();
         read_until_contains(&events, "2-sleeping");
         std::thread::sleep(Duration::from_millis(200));
 
+        close_within_2_seconds(session, &events);
+    }
+
+    #[test]
+    fn close_kills_a_shell_that_ignores_sighup() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        // The foreground `sleep 60` inherits the ignored SIGHUP and outlives
+        // the shell, so it is killed by the pid it prints.
+        session
+            .write_input(b"trap '' HUP; sh -c 'echo fg=$$; exec sleep 60'\r")
+            .unwrap();
+        let output = read_until(&events, |text| number_after(text, "fg=").is_some());
+        let _sleep = KillOnDrop(number_after(&output, "fg=").unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+
+        close_within_2_seconds(session, &events);
+    }
+
+    /// Kills a process the shell left behind when the test ends.
+    struct KillOnDrop(libc::pid_t);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    /// Closes `session` on a helper thread and checks that `close` returned
+    /// within 2 seconds, the shell was reaped and the reader thread ended.
+    fn close_within_2_seconds(session: Session, events: &Receiver<SessionEvent>) {
         let pid = session.pid() as libc::pid_t;
         let started = Instant::now();
         let (closed, done) = channel();
@@ -313,7 +375,6 @@ mod tests {
         });
         let returned = done.recv_timeout(Duration::from_secs(2));
         let took = started.elapsed();
-        unsafe { libc::kill(background, libc::SIGKILL) };
         assert_eq!(returned, Ok(()), "close took over 2 s");
 
         let alive = unsafe { libc::kill(pid, 0) };
