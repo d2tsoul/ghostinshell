@@ -76,6 +76,8 @@ pub enum DaemonMessage {
     },
     /// The whole tree: at once after `subscribe`, then after each change.
     Tree { tree: Tree },
+    /// `socket.access` does not let this client in; the connection ends after it.
+    Refused { reason: String },
 }
 
 /// A `result` carries exactly one of `ok` or `error`.
@@ -168,6 +170,18 @@ mod tests {
         let line: Value = serde_json::from_slice(&wire).unwrap();
         assert_eq!(line["type"], "tree");
         assert_eq!(line["tree"], serde_json::to_value(&tree).unwrap());
+        let read = read_incoming::<DaemonMessage>(&mut wire.as_slice()).unwrap();
+        assert_eq!(read, Some(Incoming::Message(message)));
+    }
+
+    #[test]
+    fn criterion_4_refused_is_written_and_read_back() {
+        let message = DaemonMessage::Refused {
+            reason: "no".into(),
+        };
+        let mut wire = Vec::new();
+        write_message(&mut wire, &message).unwrap();
+        assert_eq!(wire, b"{\"type\":\"refused\",\"reason\":\"no\"}\n");
         let read = read_incoming::<DaemonMessage>(&mut wire.as_slice()).unwrap();
         assert_eq!(read, Some(Incoming::Message(message)));
     }

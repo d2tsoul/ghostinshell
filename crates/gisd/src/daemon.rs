@@ -143,6 +143,16 @@ impl Daemon {
         state.subscribers.retain(|mailbox| mailbox.put(&line));
     }
 
+    /// The pid of every terminal tab's shell, read under the lock and
+    /// nothing else.
+    pub fn shell_pids(&self) -> Vec<u32> {
+        self.state()
+            .sessions
+            .values()
+            .map(|session| session.pid())
+            .collect()
+    }
+
     /// The session of a terminal tab.
     pub fn session(&self, tab: TabId) -> Option<Arc<Session>> {
         self.state().sessions.get(&tab).cloned()

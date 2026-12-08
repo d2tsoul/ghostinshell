@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gis_proto::Client;
+use gis_proto::{Client, ClientError};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -95,10 +95,12 @@ impl Gisd {
         }
     }
 
+    /// Whether `gisd` answers `hello` within `WAIT`, with `hello` or, when
+    /// its `socket.access` does not let the test in, with `refused`.
     fn answers(&self, socket: &Path) -> bool {
         let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
-            if Client::connect(socket, "test").is_ok() {
+            if let Ok(_) | Err(ClientError::Refused(_)) = Client::connect(socket, "test") {
                 return true;
             }
             thread::sleep(Duration::from_millis(20));

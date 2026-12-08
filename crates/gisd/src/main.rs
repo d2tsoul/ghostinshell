@@ -1,3 +1,4 @@
+mod access;
 mod daemon;
 mod server;
 
@@ -5,7 +6,7 @@ use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -19,11 +20,19 @@ fn main() -> ExitCode {
         Config::default()
     });
     eprintln!("socket.access {}", config.socket.access);
+    let access = config.socket.access;
+    let app = match app_path() {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("gisd: cannot find its own path: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let path = gis_proto::socket_path();
     let daemon = Arc::new(Daemon::new(&path, config));
     match bind(&path) {
         Ok(listener) => {
-            server::run(listener, daemon);
+            server::run(listener, daemon, access, app);
             ExitCode::SUCCESS
         }
         Err(message) => {
@@ -31,6 +40,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `ghostinshell` in the folder of `gisd`'s own canonical path: the app
+/// that started it, which every access lets in.
+fn app_path() -> io::Result<PathBuf> {
+    let exe = fs::canonicalize(std::env::current_exe()?)?;
+    Ok(exe.with_file_name("ghostinshell"))
 }
 
 /// Binds the socket in a folder only its owner can enter, replacing a socket
