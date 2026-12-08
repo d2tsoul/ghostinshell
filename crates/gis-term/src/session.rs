@@ -268,6 +268,7 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::{Session, SessionEvent};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, TryRecvError, channel};
     use std::time::{Duration, Instant};
@@ -567,6 +568,70 @@ mod tests {
         let (_, _, subscribed) = session.subscribe().unwrap();
         assert_eq!(subscribed.try_recv(), Ok(SessionEvent::Exited(4)));
         assert_eq!(subscribed.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    /// Writes `bytes` as input on a thread of its own and checks that
+    /// `write_input` returned within 1 second.
+    fn write_input_within_1_second(session: &Arc<Session>, bytes: Vec<u8>) {
+        let (written, done) = channel();
+        let writer = Arc::clone(session);
+        std::thread::spawn(move || {
+            let _ = written.send(writer.write_input(&bytes).is_ok());
+        });
+        assert_eq!(
+            done.recv_timeout(Duration::from_secs(1)),
+            Ok(true),
+            "write_input to a program that reads nothing did not return within 1 s"
+        );
+    }
+
+    /// A shell in raw mode, without echo, that reads no input until `then`.
+    fn not_reading(home: &Home, then: &str) -> (Arc<Session>, Receiver<SessionEvent>) {
+        let (session, events) = login_shell(home, &[], 80, 24);
+        session
+            .write_input(format!("stty raw -echo; echo raw-$((1+1)); {then}\r").as_bytes())
+            .unwrap();
+        read_until_contains(&events, "raw-2");
+        (Arc::new(session), events)
+    }
+
+    #[test]
+    fn a_query_while_typed_input_waits_stalls_no_output() {
+        let home = Home::new();
+        let (session, events) = not_reading(
+            &home,
+            "sleep 2; printf '\\033[6n'; echo after-$((2+3)); sleep 30",
+        );
+        write_input_within_1_second(&session, vec![b'x'; 65_536]);
+        read_until_contains(&events, "after-5");
+        assert!(
+            session.subscribe().is_ok(),
+            "the terminal's lock is free again"
+        );
+    }
+
+    #[test]
+    fn typed_input_waits_and_arrives_in_order() {
+        const READ: usize = 1 << 20;
+        let home = Home::new();
+        let typed = home.0.join("typed");
+        let (session, events) = not_reading(
+            &home,
+            &format!(
+                "sleep 2; head -c {READ} > {}; echo got-$((3+4))",
+                typed.display()
+            ),
+        );
+        let bytes: Vec<u8> = (b'a'..=b'z').cycle().take(8 << 20).collect();
+        write_input_within_1_second(&session, bytes.clone());
+
+        read_until_contains(&events, "got-7");
+        let read = std::fs::read(&typed).unwrap();
+        assert!(
+            read == bytes[..READ],
+            "the program read {} bytes, not the first {READ} typed",
+            read.len()
+        );
     }
 
     /// Kills a process the shell left behind when the test ends.

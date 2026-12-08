@@ -449,6 +449,91 @@ fn closing_a_tab_whose_input_is_stuck_ends_its_shell() {
     gisd.reaped(pid);
 }
 
+/// Runs `step`, failing unless it returned within 2 s.
+fn within_2_seconds<T>(what: &str, step: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let done = step();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{what} took {:?}",
+        started.elapsed()
+    );
+    done
+}
+
+#[test]
+fn a_query_behind_stuck_input_stalls_nothing() {
+    let mut gisd = Gisd::start("query");
+    let mut conn = gisd.connect();
+    let tab = gisd.new_tab(&mut conn);
+    let pid = pid_of(&gisd.tree(&mut conn), tab);
+    conn.send(ClientMessage::Attach {
+        tab,
+        cols: 80,
+        rows: 24,
+    });
+    conn.type_in(
+        tab,
+        "stty raw -echo; echo raw-$((1+1)); sleep 2; printf '\\033[6n'; echo after-$((2+3)); sleep 30\r",
+    );
+    conn.output_until(tab, "raw-2");
+    conn.type_in(tab, &"x".repeat(4096));
+
+    let typed = Instant::now();
+    let printed = Duration::from_secs(2);
+    let mut output = Vec::new();
+    while !String::from_utf8_lossy(&output).contains("after-5") {
+        let left = (printed + Duration::from_secs(2)).saturating_sub(typed.elapsed());
+        if let Incoming::Frame(frame) = conn.next(left, "after-5 within 2 s of its printing")
+            && frame.tab == tab
+        {
+            output.extend(frame.bytes);
+        }
+    }
+
+    let mut second = gisd.connect();
+    within_2_seconds("a second attach's screen", || {
+        second.send(ClientMessage::Attach {
+            tab,
+            cols: 80,
+            rows: 24,
+        });
+        second.screen(tab)
+    });
+    let asked = Instant::now();
+    second.send(ClientMessage::Rows {
+        id: 5,
+        tab,
+        from: 0,
+        count: 10,
+    });
+    loop {
+        let left = Duration::from_secs(2).saturating_sub(asked.elapsed());
+        match second.next(left, "rows within 2 s") {
+            Incoming::Message(DaemonMessage::Rows { id: 5, .. }) => break,
+            Incoming::Message(DaemonMessage::Result { id: 5, outcome }) => {
+                panic!("rows failed: {outcome:?}")
+            }
+            _ => {}
+        }
+    }
+    let mut third = gisd.connect();
+    within_2_seconds("another client's tab.new-terminal", || {
+        gisd.request(&mut third, "tab.new-terminal", json!({}))
+    });
+
+    gisd.request(&mut third, "tab.close", json!({"tab": tab}));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "shell {pid} runs 2 s after tab.close"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    gisd.reaped(pid);
+}
+
 #[test]
 fn rows_gives_scrollback_and_stops_at_its_end() {
     let mut gisd = Gisd::start("rows");

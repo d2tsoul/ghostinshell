@@ -427,3 +427,83 @@ fn a_client_that_reads_nothing_does_not_grow_gisd() {
     }
     assert!(output_between > 0, "no output came between the two screens");
 }
+
+/// Waits up to 3 s for `gisd`'s threads and descriptors to be back at
+/// `before` or under.
+fn counts_return_to(pid: u32, before: (i32, usize)) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = (threads(pid), descriptors(pid));
+        if now.0 <= before.0 && now.1 <= before.1 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "threads and descriptors {now:?}, {before:?} before the clients, 3 s after they closed"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn input_a_tab_does_not_read_does_not_grow_gisd() {
+    let mut gisd = Gisd::start("typed");
+    let mut conn = gisd.connect();
+    let tab = gisd.new_tab(&mut conn);
+    conn.attach(tab);
+    conn.type_in(tab, "stty raw -echo; echo raw-$((1+1)); sleep 60\r");
+    conn.frames_until(tab, "raw-2", WAIT);
+
+    let pid = gisd.pid();
+    let before = resident_bytes(pid).unwrap();
+    let frame = Frame {
+        tab,
+        bytes: vec![b'x'; 1 << 20],
+    };
+    let mut peak = before;
+    for _ in 0..200 {
+        frame.write_to(&mut &conn.stream).unwrap();
+        peak = peak.max(resident_bytes(pid).unwrap());
+    }
+    let answered = conn.ask(|id| ClientMessage::GetTree { id });
+    assert!(matches!(answered, Outcome::Ok(_)), "{answered:?}");
+    peak = peak.max(resident_bytes(pid).unwrap());
+    let grew = peak.saturating_sub(before);
+    assert!(
+        grew < 32 << 20,
+        "gisd grew {} MB while 200 MB was typed into a tab that reads nothing",
+        grew >> 20
+    );
+}
+
+#[test]
+fn a_query_behind_stuck_input_leaves_nothing_behind() {
+    let mut gisd = Gisd::start("stuck");
+    let mut control = gisd.connect();
+    let tab = gisd.new_tab(&mut control);
+    let warm = gisd.connect();
+    warm.attach(tab);
+    warm.type_in(tab, "echo warm-$((1+1))\r");
+    warm.frames_until(tab, "warm-2", WAIT);
+    drop(warm);
+    thread::sleep(Duration::from_millis(300));
+    let before = (threads(gisd.pid()), descriptors(gisd.pid()));
+
+    let clients: Vec<Conn> = (0..3).map(|_| gisd.connect()).collect();
+    for client in &clients {
+        client.attach(tab);
+    }
+    clients[0].type_in(
+        tab,
+        "stty raw -echo; echo raw-$((1+1)); sleep 1; printf '\\033[6n'; echo after-$((2+3)); sleep 30\r",
+    );
+    clients[0].frames_until(tab, "raw-2", WAIT);
+    for client in &clients {
+        client.type_in(tab, &"x".repeat(4096));
+    }
+    // The shell prints the query 1 s after raw-2.
+    thread::sleep(Duration::from_secs(2));
+
+    drop(clients);
+    counts_return_to(gisd.pid(), before);
+}
