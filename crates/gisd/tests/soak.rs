@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_variables)]
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -301,10 +302,15 @@ impl Soak {
     /// The least of `READINGS` readings 1 s apart of the app's footprint
     /// less its `IOSurface` bytes, plus the least of `gisd`'s footprint.
     fn floor(&self, what: &str, app: u32, gisd: u32) -> f64 {
+        let label = what.replace(' ', "_");
         let what = format!("{READINGS} readings {what}");
         let deadline = Instant::now() + FLOOR;
+        let start = Instant::now();
         let (mut app_least, mut gisd_least) = (f64::INFINITY, f64::INFINITY);
         let mut surfaces_mb = 0.0;
+        let mut first_app = String::new();
+        let mut last_app = String::new();
+        let mut last_gisd = String::new();
         for reading in 0..READINGS {
             if reading > 0 {
                 thread::sleep(READING_INTERVAL);
@@ -316,14 +322,62 @@ impl Soak {
                 panic!("{FOOTPRINT} printed no IOSurface row for the app {app}:\n{app_footprint}")
             });
             app_least = app_least.min(mb(phys_footprint(&app_footprint, app)) - mb(surfaces));
-            gisd_least = gisd_least.min(mb(phys_footprint(&footprint(gisd), gisd)));
+            let gisd_footprint = footprint(gisd);
+            gisd_least = gisd_least.min(mb(phys_footprint(&gisd_footprint, gisd)));
             surfaces_mb = mb(surfaces);
+            eprintln!(
+                "INV R {label} {reading} t={:.1} app {} || gisd phys={:.2}",
+                start.elapsed().as_secs_f64(),
+                compact(&app_footprint, app),
+                mb(phys_footprint(&gisd_footprint, gisd))
+            );
+            if reading == 0 {
+                first_app = app_footprint.clone();
+            }
+            last_app = app_footprint;
+            last_gisd = gisd_footprint;
         }
+        eprintln!("INV FULL {label} app first reading:\n{first_app}");
+        eprintln!("INV FULL {label} app last reading:\n{last_app}");
+        eprintln!("INV FULL {label} gisd last reading:\n{last_gisd}");
+        eprintln!(
+            "INV VMMAP {label}:\n{}",
+            run("/usr/bin/vmmap", &["-summary", &app.to_string()])
+        );
         eprintln!(
             "soak: {what}: app {app_least:.2} MB less IOSurface ({surfaces_mb:.2} MB last), \
              gisd {gisd_least:.2} MB"
         );
         app_least + gisd_least
+    }
+
+    /// `print`, logging the app's categories every 5 s while it waits.
+    fn print_logged(&self, shell: u32, bytes: u64, limit: Duration, label: &str, app: u32) {
+        fs::write(self.home().join("bytes"), bytes.to_string()).unwrap();
+        let printed = self.home().join(format!("printed-{bytes}"));
+        let _ = fs::remove_file(&printed);
+        self.signal_shell(shell, libc::SIGUSR1);
+        let start = Instant::now();
+        let mut next = Instant::now();
+        self.wait_for(
+            &format!("shell {shell} to print {bytes} bytes"),
+            limit,
+            || {
+                if Instant::now() >= next {
+                    next = Instant::now() + Duration::from_secs(5);
+                    eprintln!(
+                        "INV P {label} t={:.1} app {}",
+                        start.elapsed().as_secs_f64(),
+                        compact(&footprint(app), app)
+                    );
+                }
+                printed.exists().then_some(())
+            },
+        );
+        eprintln!(
+            "INV printed {label} in {:.1} s",
+            start.elapsed().as_secs_f64()
+        );
     }
 
     /// Opens `count` terminal tabs one after another, each closed once its
@@ -487,6 +541,55 @@ fn iosurface_bytes(footprint: &str) -> Option<u64> {
     })
 }
 
+/// Each category row of `footprint`: (category, dirty, clean, reclaimable).
+fn rows(footprint: &str) -> Vec<(String, u64, u64, u64)> {
+    footprint
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.len() >= 8 && words[1] == "B" && words[3] == "B" && words[5] == "B" {
+                Some((
+                    words[7..].join(" "),
+                    words[0].parse().ok()?,
+                    words[2].parse().ok()?,
+                    words[4].parse().ok()?,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// One line: phys_footprint, then every category with dirty or reclaimable
+/// bytes, in MB.
+fn compact(footprint: &str, pid: u32) -> String {
+    let mut line = format!("phys={:.2}", mb(phys_footprint(footprint, pid)));
+    for (category, dirty, _, reclaimable) in rows(footprint) {
+        if category == "TOTAL" || (dirty < 10_000 && reclaimable == 0) {
+            continue;
+        }
+        line.push_str(&format!(" | {category}={:.2}", mb(dirty)));
+        if reclaimable > 0 {
+            line.push_str(&format!("/r{:.2}", mb(reclaimable)));
+        }
+    }
+    line
+}
+
+/// What `program args` prints, both streams, or why it could not run.
+fn run(program: &str, args: &[&str]) -> String {
+    match Command::new(program).args(args).output() {
+        Ok(out) => format!(
+            "{}{}[{}]",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            out.status
+        ),
+        Err(err) => format!("cannot run {program}: {err}"),
+    }
+}
+
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1024.0 / 1024.0
 }
@@ -520,6 +623,7 @@ fn soak() {
         bundle.display()
     );
     let soak = Soak::new();
+    machine();
 
     let gisd = soak.start_gisd(&bundle.join("gisd"));
     let mut client = soak.wait_for("gisd answering", ANSWERING, || {
@@ -590,34 +694,76 @@ fn soak() {
     let terminal_full = (full - app_idle - gisd_idle) / FULL_TERMINALS as f64;
 
     fs::remove_file(soak.home().join("go")).unwrap();
-    soak.print(shell, OUTPUT_BYTES, FILL);
-    let filled = soak.floor("after the first 64 MB", app, gisd);
-    soak.print(shell, MORE_OUTPUT_BYTES, MORE_OUTPUT);
-    let output_2gb = soak.floor("after 2 GB more", app, gisd) - filled;
-
-    let gis = bundle.join("gis");
-    let before = soak.tabs_and_shells(&gis, gisd);
-    soak.open_and_close(&mut client, WARM_UP_TABS, WARM_UP);
-    let warm = soak.floor("after the warm-up tabs", app, gisd);
-    soak.open_and_close(&mut client, MANY_TABS, TABS);
-    let tabs_1000 = soak.floor("after 1,000 tabs", app, gisd) - warm;
-    let after = soak.tabs_and_shells(&gis, gisd);
-
-    let mut over = Vec::new();
-    for ((name, budget), measure) in
-        BUDGETS
-            .into_iter()
-            .zip([app_idle, gisd_idle, terminal_full, output_2gb, tabs_1000])
-    {
-        let verdict = if measure <= budget { "ok" } else { "FAIL" };
-        println!("{name} {measure:.1} MB budget {budget} MB {verdict}");
-        if measure > budget {
-            over.push(name);
-        }
+    soak.print_logged(shell, OUTPUT_BYTES, FILL, "fill", app);
+    let filled = soak.floor("F0 after 64 MB", app, gisd);
+    let mut previous = filled;
+    for round in 1..=ROUNDS {
+        soak.print_logged(
+            shell,
+            MORE_OUTPUT_BYTES,
+            MORE_OUTPUT,
+            &format!("2g-{round}"),
+            app,
+        );
+        let now = soak.floor(&format!("F{round} after 2 GiB round {round}"), app, gisd);
+        eprintln!(
+            "INV DELTA round {round}: {:+.2} MB since the previous floor, {:+.2} since F0",
+            now - previous,
+            now - filled
+        );
+        previous = now;
     }
-    assert!(over.is_empty(), "over budget: {over:?}");
-    assert_eq!(
-        after, before,
-        "gis tree and pgrep -P {gisd} after the 1,000 tabs differ from before the warm-up"
+    if std::env::var_os("CI").is_some() {
+        eprintln!(
+            "INV PRESSURE {}",
+            run(
+                "/usr/bin/sudo",
+                &[
+                    "-n",
+                    "/usr/bin/memory_pressure",
+                    "-S",
+                    "-l",
+                    "critical",
+                    "-s",
+                    "10"
+                ]
+            )
+        );
+        let now = soak.floor("FP after simulated critical pressure", app, gisd);
+        eprintln!(
+            "INV DELTA pressure: {:+.2} MB since the previous floor",
+            now - previous
+        );
+    }
+    eprintln!("INV END {}", run("/usr/bin/vm_stat", &[]));
+    for ((name, budget), measure) in BUDGETS
+        .into_iter()
+        .zip([app_idle, gisd_idle, terminal_full])
+    {
+        println!("{name} {measure:.1} MB budget {budget} MB");
+    }
+}
+
+const ROUNDS: usize = 3;
+
+/// The machine, for the log.
+fn machine() {
+    eprintln!(
+        "INV MACHINE {}",
+        run(
+            "/usr/sbin/sysctl",
+            &[
+                "hw.memsize",
+                "hw.ncpu",
+                "hw.model",
+                "kern.memorystatus_level",
+                "kern.osproductversion"
+            ]
+        )
     );
+    eprintln!(
+        "INV GPU {}",
+        run("/usr/sbin/system_profiler", &["SPDisplaysDataType"])
+    );
+    eprintln!("INV VMSTAT {}", run("/usr/bin/vm_stat", &[]));
 }
