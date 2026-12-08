@@ -268,7 +268,7 @@ pub(crate) mod tests {
         let daemon = FakeDaemon::start("startup-app-compose", empty_tree(), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         let input_method = |input: &dyn Fn(&mut TestInput, &mut gpui_kit::App),
-                                cx: &mut TestAppContext| {
+                            cx: &mut TestAppContext| {
             cx.update_window(window, |_, window, cx| {
                 let terminal = root.read(cx).terminal().unwrap().clone();
                 let bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
