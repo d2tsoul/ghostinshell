@@ -4,6 +4,7 @@ use gis_ui::RootView;
 use gpui_kit::{AppContext, WindowOptions};
 
 fn main() {
+    let config = gis_ui::startup_config();
     // After start-up nothing waits for an answer: the reader takes the
     // original `Client`, and the window writes through its clone. On an
     // error the window shows it and the `Client` is dropped, so a late
@@ -25,8 +26,8 @@ fn main() {
         gpui_kit::init(cx);
         let window = gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
             cx.new(|cx| match connected {
-                Ok((writer, tab, inbox)) => RootView::new(writer, tab, inbox, cx),
-                Err(error) => RootView::failed(error),
+                Ok((writer, tab, inbox)) => RootView::new(config, writer, tab, inbox, cx),
+                Err(error) => RootView::failed(config, error),
             })
         });
         cx.spawn(async move |cx| {
