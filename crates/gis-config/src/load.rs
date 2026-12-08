@@ -93,9 +93,9 @@ fn line_at(bytes: &[u8], offset: usize) -> usize {
 struct File {
     theme: Option<Spanned<String>>,
     background_image: Option<Spanned<String>>,
-    background_image_opacity: Option<Spanned<f32>>,
-    background_opacity: Option<Spanned<f32>>,
-    background_blur: Option<Spanned<f32>>,
+    background_image_opacity: Option<Spanned<f64>>,
+    background_opacity: Option<Spanned<f64>>,
+    background_blur: Option<Spanned<f64>>,
     #[serde(default)]
     sidebar: SidebarFile,
     #[serde(default)]
@@ -122,7 +122,7 @@ struct File {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct SidebarFile {
     tint: Option<Spanned<String>>,
-    tint_opacity: Option<Spanned<f32>>,
+    tint_opacity: Option<Spanned<f64>>,
     #[serde(default, rename = "workspaces")]
     _workspaces: IgnoredAny,
     #[serde(default, rename = "filetree")]
@@ -175,11 +175,11 @@ impl File {
         }
         if let Some(blur) = self.background_blur {
             let value = *blur.get_ref();
-            if !(value.is_finite() && value >= 0.0) {
+            if !(0.0..=f64::from(f32::MAX)).contains(&value) {
                 let message = format!("background-blur is {value}; it takes a number from 0 up");
                 return Err(Invalid::at(&blur, message));
             }
-            config.background_blur = value;
+            config.background_blur = value as f32;
         }
         if let Some(tint) = self.sidebar.tint {
             config.sidebar.tint = Some(rgb(tint)?);
@@ -205,10 +205,11 @@ impl File {
     }
 }
 
-fn fraction(key: &str, value: Spanned<f32>) -> Result<f32, Invalid> {
+/// Checked before it narrows to `f32`, which would round 1.00000001 to 1.
+fn fraction(key: &str, value: Spanned<f64>) -> Result<f32, Invalid> {
     let number = *value.get_ref();
     if (0.0..=1.0).contains(&number) {
-        Ok(number)
+        Ok(number as f32)
     } else {
         let message = format!("{key} is {number}; it takes a number from 0 to 1");
         Err(Invalid::at(&value, message))
@@ -459,6 +460,18 @@ mod tests {
             "background-opacity",
         );
         refused_at("inf", "\n\nbackground-blur = inf\n", 3, "background-blur");
+        refused_at(
+            "huge",
+            "\n\nbackground-blur = 1e39\n",
+            3,
+            "1000000000000000000000000000000000000000",
+        );
+        refused_at(
+            "over",
+            "\n\nbackground-opacity = 1.00000001\n",
+            3,
+            "1.00000001",
+        );
     }
 
     #[test]
