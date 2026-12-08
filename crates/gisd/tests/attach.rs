@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 /// How long one test may talk to its `gisd` before the watchdog kills it,
 /// which ends every read still waiting. Past the lagging-client test's
 /// `LAGGING_WITHIN`, so that limit is the one that fires.
-const DEADLINE: Duration = Duration::from_secs(120);
+const DEADLINE: Duration = Duration::from_secs(150);
 
 /// How long a test waits for one thing a shell does.
 const WAIT: Duration = Duration::from_secs(10);
@@ -959,10 +959,10 @@ fn a_rows_answer_comes_in_order_with_the_output() {
 #[test]
 fn a_rows_answer_to_a_client_dropped_for_lagging_is_never_older_than_its_screen() {
     const ROUNDS: u64 = 250;
-    /// Five times the rounds' time on GitHub's runner, about 16.5 s; here
-    /// they take 3.6 s idle or under one `yes` loop per core, 3.5 s of it
-    /// their own sleeps.
-    const LAGGING_WITHIN: Duration = Duration::from_secs(90);
+    /// Over five times the rounds' time on GitHub's runner, 16.5 to 18.7 s;
+    /// here they take 3.6 s idle or under one `yes` loop per core, 3.5 s of
+    /// it their own sleeps.
+    const LAGGING_WITHIN: Duration = Duration::from_secs(120);
     let mut gisd = Gisd::start("lagging");
     let mut conn = gisd.connect();
     let tab = gisd.new_tab(&mut conn);
