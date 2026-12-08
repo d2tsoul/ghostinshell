@@ -106,6 +106,22 @@ impl Terminal {
         path_of(self.inner.pwd().ok()?)
     }
 
+    /// The title last set with OSC 0 or 2, none when unset or cleared. It
+    /// keeps whole UTF-8 characters and no control character: libghostty-vt
+    /// cuts a title at 1,024 bytes, even inside a character, and keeps DEL
+    /// and C1 controls.
+    pub fn title(&self) -> Option<String> {
+        let title: String = self
+            .inner
+            .title()
+            .ok()?
+            .utf8_chunks()
+            .flat_map(|chunk| chunk.valid().chars())
+            .filter(|c| !c.is_control())
+            .collect();
+        (!title.is_empty()).then_some(title)
+    }
+
     pub fn history_len(&self) -> Result<usize, Error> {
         self.inner.scrollback_rows()
     }
@@ -357,6 +373,38 @@ mod tests {
         assert_eq!(terminal.pwd().as_deref(), Some(Path::new("/tmp")));
         terminal.write(b"\x1b]7;\x07");
         assert_eq!(terminal.pwd(), None);
+    }
+
+    fn title_after(terminal: &mut Terminal, title: &str) -> Option<String> {
+        terminal.write(format!("\x1b]2;{title}\x07").as_bytes());
+        terminal.title()
+    }
+
+    #[test]
+    fn criterion_2_title_is_the_last_osc_0_or_2_in_whole_characters_without_controls() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        assert_eq!(terminal.title(), None);
+        terminal.write(b"\x1b]2;build logs\x07");
+        assert_eq!(terminal.title().as_deref(), Some("build logs"));
+        terminal.write(b"\x1b]0;vim\x07");
+        assert_eq!(terminal.title().as_deref(), Some("vim"));
+        assert_eq!(
+            title_after(&mut terminal, "a\u{7f}b\u{85}c").as_deref(),
+            Some("abc")
+        );
+
+        let euros = title_after(&mut terminal, &"€".repeat(500));
+        assert_eq!(euros, Some("€".repeat(341)));
+        let huge = "x".repeat(1 << 20);
+        assert_eq!(title_after(&mut terminal, &huge), euros);
+    }
+
+    #[test]
+    fn title_of_only_controls_or_cleared_is_none() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        assert_eq!(title_after(&mut terminal, "\u{7f}\u{85}\u{9b}"), None);
+        assert_eq!(title_after(&mut terminal, "vim").as_deref(), Some("vim"));
+        assert_eq!(title_after(&mut terminal, ""), None);
     }
 
     #[test]

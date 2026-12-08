@@ -1,18 +1,18 @@
-use std::io;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gis_config::Config;
 use gis_core::tree::TabId;
-use gis_proto::{Client, ClientMessage, Frame};
+use gis_proto::{ClientMessage, Frame};
 use gis_term::{KeyEncoder, KeyPress, Terminal};
 use gpui_kit::{
-    Bounds, Context, EntityInputHandler, FocusHandle, Font, IntoElement, KeyDownEvent, Pixels,
+    App, Bounds, Context, EntityInputHandler, FocusHandle, Font, IntoElement, KeyDownEvent, Pixels,
     Point, Render, ScrollEvent, SharedString, UTF16Selection, Window, div, font, point, prelude::*,
     px,
 };
 
+use crate::root_view::{Asked, Link};
 use crate::terminal_element::{PaintBuffers, TerminalElement, cell_size};
 use crate::terminal_grid::{GridCursor, TerminalGrid};
 
@@ -22,6 +22,10 @@ pub const MAX_CELLS: u16 = 1000;
 /// How long a write to `gisd` may wait on the UI thread before the view
 /// gives up on the connection. *First value.*
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The view's key context, where the app's window gives the terminal the
+/// keys gpui-base's `Root` binds.
+pub(crate) const KEY_CONTEXT: &str = "Terminal";
 
 /// The mirror's size until the view is laid out; nothing is sent at it.
 const UNSIZED: (u16, u16) = (80, 24);
@@ -48,10 +52,10 @@ pub enum Feed<'a> {
 /// text the input method commits as one input frame, encoded in the
 /// mirror's modes. The wheel scrolls it back through the scrollback only
 /// `gisd` holds, fetched with `rows` as it moves; a key it sends returns it
-/// to the live screen.
+/// to the live screen. Dropped, it sends `detach` if it attached.
 pub struct TerminalView {
     tab: TabId,
-    client: Rc<Client>,
+    link: Rc<Link>,
     config: Config,
     font: Font,
     mirror: Terminal,
@@ -59,8 +63,10 @@ pub struct TerminalView {
     /// The size last sent to `gisd`; none before the first layout.
     sent: Option<(u16, u16)>,
     paint: PaintBuffers,
-    /// Made on the first draw, which takes focus when nothing has it.
-    focus: Option<FocusHandle>,
+    focus: FocusHandle,
+    /// Whether the view was drawn: its first draw takes focus when nothing
+    /// has it.
+    drawn: bool,
     encoder: KeyEncoder,
     /// The input frame, reused for every key and commit.
     input: Frame,
@@ -72,8 +78,6 @@ pub struct TerminalView {
     wheel: Pixels,
     /// The id of the one `rows` request in flight, if any; none while live.
     asked: Option<u64>,
-    /// The id of the next `rows` request.
-    next_id: u64,
     /// `gisd` answered that the tab holds no scrollback, and no output has
     /// come since: the wheel asks nothing.
     no_scrollback: bool,
@@ -117,25 +121,24 @@ pub(crate) struct Shown<'a> {
 }
 
 impl TerminalView {
-    /// `client` is the connection the view writes to; it reads nothing from it.
+    /// `link` is the connection the view writes to; it reads nothing from it.
     pub fn new(
         tab: TabId,
-        client: Rc<Client>,
+        link: Rc<Link>,
         config: Config,
+        cx: &mut App,
     ) -> Result<TerminalView, gis_term::Error> {
-        // macOS refuses a timeout on a connection `gisd` has already closed,
-        // and a write to one fails at once.
-        let _ = client.set_write_timeout(Some(WRITE_TIMEOUT));
         Ok(TerminalView {
             tab,
-            client,
+            link,
             font: font(config.font_family.clone()),
             mirror: Terminal::new(UNSIZED.0, UNSIZED.1, 0)?,
             grid: TerminalGrid::new()?,
             config,
             sent: None,
             paint: PaintBuffers::default(),
-            focus: None,
+            focus: cx.focus_handle(),
+            drawn: false,
             encoder: KeyEncoder::new()?,
             input: Frame {
                 tab: tab.0,
@@ -145,7 +148,6 @@ impl TerminalView {
             scroll: Scroll::Live,
             wheel: px(0.),
             asked: None,
-            next_id: 1,
             no_scrollback: false,
         })
     }
@@ -274,8 +276,7 @@ impl TerminalView {
             }
             Some(history) => (history - back.offset, back.offset.min(u64::from(rows))),
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.link.next_id(Asked::Rows(self.tab));
         self.asked = Some(id);
         self.send(ClientMessage::Rows {
             id,
@@ -342,6 +343,20 @@ impl TerminalView {
             self.go_live();
         } else {
             self.ask();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> Option<u64> {
+        self.asked
+    }
+
+    /// Takes `gisd`'s refusal of `rows` request `id`: the view goes live if
+    /// it was the request in flight.
+    pub(crate) fn rows_refused(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.asked == Some(id) {
+            self.go_live();
+            cx.notify();
         }
     }
 
@@ -413,8 +428,9 @@ impl TerminalView {
         }
     }
 
+    /// Always some; `TerminalElement` takes it as an option.
     pub(crate) fn focus_handle(&self) -> Option<&FocusHandle> {
-        self.focus.as_ref()
+        Some(&self.focus)
     }
 
     pub(crate) fn marked(&self) -> &SharedString {
@@ -480,47 +496,41 @@ impl TerminalView {
     }
 
     fn send(&self, message: ClientMessage) {
-        self.written(self.client.send(&message));
+        self.link.send(&message);
     }
 
     /// Sends the input frame and returns the view to live.
     fn send_input(&mut self) {
         self.go_live();
-        self.written(self.client.send_frame(&self.input));
+        self.link.send_frame(&self.input);
     }
+}
 
-    /// A write that failed may have sent part of a frame, so the connection
-    /// ends: the reader sees it end and the window says so, and every later
-    /// write fails at once, its key dropped.
-    fn written(&self, result: io::Result<()>) {
-        let Err(err) = result else {
-            return;
-        };
-        if err.kind() == io::ErrorKind::WouldBlock {
-            eprintln!(
-                "ghostinshell: gisd took no input for {} s; closing the connection",
-                WRITE_TIMEOUT.as_secs()
-            );
+impl Drop for TerminalView {
+    fn drop(&mut self) {
+        if self.sent.is_some() {
+            self.send(ClientMessage::Detach { tab: self.tab.0 });
         }
-        let _ = self.client.shutdown();
     }
 }
 
 impl Render for TerminalView {
+    /// The input method asks nothing of a view without focus, so marked
+    /// text there would stay drawn: a view drawn without focus drops it.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = match &self.focus {
-            Some(focus) => focus.clone(),
-            None => {
-                let focus = cx.focus_handle();
-                if window.focused(cx).is_none() {
-                    window.focus(&focus, cx);
-                }
-                self.focus.insert(focus).clone()
+        if !self.drawn {
+            self.drawn = true;
+            if window.focused(cx).is_none() {
+                window.focus(&self.focus, cx);
             }
-        };
+        }
+        if !self.marked.is_empty() && !self.focus.is_focused(window) {
+            self.marked = SharedString::default();
+        }
         div()
             .size_full()
-            .track_focus(&focus)
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement::new(cx.entity()))
@@ -686,15 +696,17 @@ pub(crate) mod tests {
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
         AnyWindowHandle, AppContext, Bounds, ElementInputHandler, EntityInputHandler, Pixels,
-        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle,
-        WindowOptions, font, point, px, size,
+        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle, font,
+        point, px, size,
     };
     use serde_json::json;
 
     use super::{Back, Feed, Scroll, TerminalView, WRITE_TIMEOUT};
-    use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree};
+    use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree, tree_on};
     use crate::reader::{WAITING_LIMIT, read_daemon};
-    use crate::root_view::RootView;
+    use crate::root_view::{Link, RootView};
+    use crate::startup::open_app_window;
+    use crate::tab_bar::TAB_BAR_HEIGHT;
     use crate::terminal_element::cell_size;
 
     /// A window `cols` by `rows` cells of the default font, with half a cell
@@ -710,6 +722,13 @@ pub(crate) mod tests {
             cell.width * (f32::from(cols) + 0.5),
             cell.height * (f32::from(rows) + 0.5),
         )
+    }
+
+    /// A window whose one pane holds `cols` by `rows` cells below its tab
+    /// bar and inside its 1 px border.
+    pub(crate) fn pane_window_size(cols: u16, rows: u16, cx: &TestAppContext) -> Size<Pixels> {
+        let cells = window_size(cols, rows, cx);
+        size(cells.width + px(2.), cells.height + px(2. + TAB_BAR_HEIGHT))
     }
 
     pub(crate) fn draw(window: impl Into<AnyWindowHandle>, cx: &mut TestAppContext) {
@@ -761,8 +780,8 @@ pub(crate) mod tests {
 
     /// Everything `daemon` received once a `subscribe` written after it on
     /// the same connection arrived.
-    fn received_by_now(daemon: &FakeDaemon, client: &Client) -> Vec<Received> {
-        client.send(&ClientMessage::Subscribe).unwrap();
+    fn received_by_now(daemon: &FakeDaemon, link: &Link) -> Vec<Received> {
+        link.client().send(&ClientMessage::Subscribe).unwrap();
         daemon.wait_for("subscribe", |received| {
             received.contains(&Received::Message(ClientMessage::Subscribe))
         })
@@ -773,11 +792,11 @@ pub(crate) mod tests {
     fn bare_view(
         daemon: &FakeDaemon,
         cx: &mut TestAppContext,
-    ) -> (WindowHandle<TerminalView>, Rc<Client>) {
-        let client = Rc::new(daemon.connect());
+    ) -> (WindowHandle<TerminalView>, Rc<Link>) {
+        let client = Rc::new(Link::new(daemon.connect()));
         let view_client = Rc::clone(&client);
-        let window = cx.open_window(window_size(80, 24, cx), |_, _| {
-            TerminalView::new(TabId(3), view_client, Config::default()).unwrap()
+        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+            TerminalView::new(TabId(3), view_client, Config::default(), cx).unwrap()
         });
         draw(window, cx);
         (window, client)
@@ -834,9 +853,9 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn a_screen_of_200_lines_shows_the_last_and_keeps_no_scrollback(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::start("view-screen", empty_tree(), json!({}));
-        let client = Rc::new(daemon.connect());
-        let window = cx.open_window(window_size(80, 24, cx), |_, _| {
-            TerminalView::new(TabId(3), client, Config::default()).unwrap()
+        let client = Rc::new(Link::new(daemon.connect()));
+        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+            TerminalView::new(TabId(3), client, Config::default(), cx).unwrap()
         });
         draw(window, cx);
         let lines: Vec<String> = (1..=200).map(|n| n.to_string()).collect();
@@ -861,17 +880,17 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn sizes_go_out_after_layout_and_once_each(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::start("view-sizes", empty_tree(), json!({}));
-        let client = Rc::new(daemon.connect());
+        let client = Rc::new(Link::new(daemon.connect()));
         let view_client = Rc::clone(&client);
-        let window = cx.open_window(size(px(0.), px(0.)), |_, _| {
-            TerminalView::new(TabId(3), view_client, Config::default()).unwrap()
+        let window = cx.open_window(size(px(0.), px(0.)), |_, cx| {
+            TerminalView::new(TabId(3), view_client, Config::default(), cx).unwrap()
         });
         draw(window, cx);
         for (cols, rows) in [(80, 24), (100, 30), (100, 30)] {
             cx.simulate_window_resize(window.into(), window_size(cols, rows, cx));
             draw(window, cx);
         }
-        client.send(&ClientMessage::Subscribe).unwrap();
+        client.client().send(&ClientMessage::Subscribe).unwrap();
         let received = daemon.wait_for("subscribe after the sizes", |received| {
             received.contains(&Received::Message(ClientMessage::Subscribe))
         });
@@ -900,12 +919,12 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn a_ui_that_falls_behind_drops_output_past_4mb_and_attaches_again(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let daemon = FakeDaemon::start("view-lag", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("view-lag", tree_on(3), json!({}));
         let client = daemon.connect();
         let writer = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
         let watch = inbox.watch();
-        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+        let window = cx.open_window(pane_window_size(80, 24, cx), |_, cx| {
             RootView::new(Config::default(), writer, TabId(3), inbox, cx)
         });
         let row_0 = |cx: &mut TestAppContext| {
@@ -960,10 +979,10 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn keys_typed_before_attach_go_out_in_a_fresh_terminals_modes(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::start("view-early-keys", empty_tree(), json!({}));
-        let client = Rc::new(daemon.connect());
+        let client = Rc::new(Link::new(daemon.connect()));
         let view_client = Rc::clone(&client);
-        let window = cx.open_window(size(px(0.), px(0.)), |_, _| {
-            TerminalView::new(TabId(3), view_client, Config::default()).unwrap()
+        let window = cx.open_window(size(px(0.), px(0.)), |_, cx| {
+            TerminalView::new(TabId(3), view_client, Config::default(), cx).unwrap()
         });
         draw(window, cx);
         cx.simulate_keystrokes(window.into(), "a up");
@@ -999,11 +1018,11 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn criterion_5_escape_is_encoded_in_the_modes_gisd_sent(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let daemon = FakeDaemon::start("view-kitty", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("view-kitty", tree_on(3), json!({}));
         let client = daemon.connect();
         let writer = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
-        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+        let window = cx.open_window(pane_window_size(80, 24, cx), |_, cx| {
             RootView::new(Config::default(), writer, TabId(3), inbox, cx)
         });
         draw(window, cx);
@@ -1208,7 +1227,7 @@ pub(crate) mod tests {
         let writer = client.try_clone().unwrap();
         let marker = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
-        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+        let window = cx.open_window(pane_window_size(80, 24, cx), |_, cx| {
             RootView::new(Config::default(), writer, TabId(3), inbox, cx)
         });
         draw(window, cx);
@@ -1222,7 +1241,7 @@ pub(crate) mod tests {
         name: &str,
         cx: &mut TestAppContext,
     ) -> (FakeDaemon, WindowHandle<RootView>, Client) {
-        let daemon = FakeDaemon::start(name, empty_tree(), json!({}));
+        let daemon = FakeDaemon::start(name, tree_on(3), json!({}));
         let terminal = hundred_lines();
         let screen = terminal.screen_bytes().unwrap();
         daemon.serve_rows(terminal);
@@ -1408,7 +1427,7 @@ pub(crate) mod tests {
     fn a_gisd_that_never_answers_rows_leaves_keys_and_the_next_scroll_working(
         cx: &mut TestAppContext,
     ) {
-        let daemon = FakeDaemon::start("scroll-unanswered", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("scroll-unanswered", tree_on(3), json!({}));
         let screen = hundred_lines().screen_bytes().unwrap();
         let (window, marker) = root_showing(&daemon, &screen, cx);
         run_until(window, cx, "n100 on row 22", |cx| {
@@ -1498,12 +1517,16 @@ pub(crate) mod tests {
         assert_eq!(held(window, cx), 0);
         assert_eq!(composing.len(), 1, "{composing:?}");
         let under = composing[0].bounds;
-        let (row_23, row_24) = (
-            (cell.height * 23.).scale(scale).0,
-            (cell.height * 24.).scale(scale).0,
+        let top = px(1. + TAB_BAR_HEIGHT);
+        let (left, row_23, row_24) = (
+            px(1.).scale(scale).0,
+            (top + cell.height * 23.).scale(scale).0,
+            (top + cell.height * 24.).scale(scale).0,
         );
         assert!(
-            under.origin.x.0.abs() <= 1. && under.origin.y.0 > row_23 && under.origin.y.0 <= row_24,
+            (under.origin.x.0 - left).abs() <= 1.
+                && under.origin.y.0 > row_23
+                && under.origin.y.0 <= row_24,
             "the underline is at {under:?}, not under the live cursor at column 0 of row 23"
         );
 
@@ -1514,7 +1537,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn output_before_the_first_answer_shows_no_row_twice(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("scroll-early-output", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("scroll-early-output", tree_on(3), json!({}));
         let mut terminal = hundred_lines();
         let (window, _) = root_showing(&daemon, &terminal.screen_bytes().unwrap(), cx);
         run_until(window, cx, "n100 on row 22", |cx| {
@@ -1558,7 +1581,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn answers_not_to_the_request_in_flight_are_dropped(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("scroll-stale", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("scroll-stale", tree_on(3), json!({}));
         let terminal = hundred_lines();
         let (window, marker) = root_showing(&daemon, &terminal.screen_bytes().unwrap(), cx);
         run_until(window, cx, "n100 on row 22", |cx| {
@@ -1616,7 +1639,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn no_scrollback_or_no_size_moves_nothing(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("scroll-alternate", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("scroll-alternate", tree_on(3), json!({}));
         let mut terminal = hundred_lines();
         terminal.write(b"\x1b[?1049h\x1b[Hfull screen");
         assert_eq!(terminal.history_len().unwrap(), 0);
@@ -1680,10 +1703,10 @@ pub(crate) mod tests {
         );
 
         let bare = FakeDaemon::start("scroll-unsized", empty_tree(), json!({}));
-        let client = Rc::new(bare.connect());
+        let client = Rc::new(Link::new(bare.connect()));
         let view_client = Rc::clone(&client);
-        let no_size = cx.open_window(size(px(0.), px(0.)), |_, _| {
-            TerminalView::new(TabId(3), view_client, Config::default()).unwrap()
+        let no_size = cx.open_window(size(px(0.), px(0.)), |_, cx| {
+            TerminalView::new(TabId(3), view_client, Config::default(), cx).unwrap()
         });
         draw(no_size, cx);
         no_size
@@ -1692,14 +1715,13 @@ pub(crate) mod tests {
         assert_eq!(rows_asked(&received_by_now(&bare, &client)), []);
     }
 
-    /// The app's way to a window: `gpui_kit::init`, then `gpui_kit::open_window`
-    /// with the options `main.rs` passes, which wraps `RootView` in
-    /// gpui-base's `Root`. Sized to 80 by 24 cells afterwards.
+    /// The app's way to a window: `open_app_window` with the size `main.rs`
+    /// passes, which wraps `RootView` in gpui-base's `Root`. Sized to 80 by
+    /// 24 cells afterwards.
     #[gpui_kit::test]
     async fn the_wheel_and_a_key_work_in_a_window_opened_as_the_app_does(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        cx.update(gpui_kit::init);
-        let daemon = FakeDaemon::start("scroll-app-window", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("scroll-app-window", tree_on(3), json!({}));
         let terminal = hundred_lines();
         let screen = terminal.screen_bytes().unwrap();
         daemon.serve_rows(terminal);
@@ -1708,12 +1730,12 @@ pub(crate) mod tests {
         let marker = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
         let opening = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            open_app_window(None, cx, move |_, cx| {
                 cx.new(|cx| RootView::new(Config::default(), writer, TabId(3), inbox, cx))
             })
         });
         let (window, root) = opening.await.unwrap();
-        cx.simulate_window_resize(window, window_size(80, 24, cx));
+        cx.simulate_window_resize(window, pane_window_size(80, 24, cx));
         draw(window, cx);
         daemon.wait_for("attach", |received| attaches(received) == 1);
         daemon.send_screen(3, &screen);

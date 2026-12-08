@@ -33,6 +33,8 @@ pub struct Session {
     /// written to it wakes the reader to write waiting input.
     stop: Mutex<Option<UnixStream>>,
     pid: u32,
+    /// The file name of the program, the title until it sets one.
+    program: String,
     subscribers: Arc<Mutex<Subscribers>>,
     status: Arc<OnceLock<u32>>,
 }
@@ -68,6 +70,11 @@ impl Session {
         rows: u16,
         scrollback_limit: usize,
     ) -> io::Result<(Self, Receiver<SessionEvent>)> {
+        let name = Path::new(program.as_ref())
+            .file_name()
+            .unwrap_or(program.as_ref())
+            .to_string_lossy()
+            .into_owned();
         let mut terminal = Terminal::new(cols, rows, scrollback_limit).map_err(io::Error::other)?;
         let pty = Pty::spawn(program, args, cwd, env, cols, rows)?;
         let pid = pty.pid();
@@ -109,6 +116,7 @@ impl Session {
             reader: Mutex::new(Some(reader)),
             stop: Mutex::new(Some(stop)),
             pid,
+            program: name,
             subscribers,
             status,
         };
@@ -186,15 +194,26 @@ impl Session {
     }
 
     /// The working directory: the shell's last OSC 7, else that of the job
-    /// in the foreground, else the shell's own.
+    /// in the foreground, else the shell's own. Read by pid only under the
+    /// PTY's lock while the shell is unreaped, so its pid is still its own.
     pub fn cwd(&self) -> Option<PathBuf> {
         if let Some(path) = lock(&self.terminal).pwd() {
             return Some(path);
         }
-        let foreground = lock(&self.pty).foreground_pid();
-        foreground
+        let pty = lock(&self.pty);
+        if pty.exit_status().is_some() {
+            return None;
+        }
+        pty.foreground_pid()
             .and_then(process_cwd)
             .or_else(|| process_cwd(self.pid))
+    }
+
+    /// The title the program last set, else the program's file name.
+    pub fn title(&self) -> String {
+        lock(&self.terminal)
+            .title()
+            .unwrap_or_else(|| self.program.clone())
     }
 
     /// The program's exit code once it has exited and been reaped.
@@ -210,7 +229,9 @@ impl Session {
     /// Ends the program within its grace period, reaps it and joins the
     /// reader, however many others hold this session. It runs once: a call
     /// racing it returns when it has. Afterwards `subscribe` gives `Exited`
-    /// at once, input is dropped, and the screen and scrollback stay.
+    /// at once, input is dropped, and the screen and scrollback stay. It
+    /// deadlocks if the caller holds `terminal()`: the reader it joins
+    /// waits for that lock.
     pub fn end(&self) {
         let mut reader = lock(&self.reader);
         let Some(running) = reader.take() else {
@@ -586,6 +607,13 @@ mod tests {
             "{screen:?}"
         );
         assert!(screen.contains("42-login"), "{screen:?}");
+    }
+
+    #[test]
+    fn title_is_the_programs_file_name_until_it_sets_one() {
+        let home = Home::new();
+        let (session, _events) = login_shell(&home, &[], 80, 24);
+        assert_eq!(session.title(), "zsh");
     }
 
     #[test]
