@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use gis_core::tree::{TabKind, Tree};
+use gis_core::tree::{Axis, SplitTree, TabKind, Tree};
 use gis_proto::{
     ClientMessage, DaemonMessage, Frame, Incoming, Outcome, PROTOCOL_VERSION, read_incoming,
     write_message,
@@ -321,6 +321,59 @@ impl Conn {
                 };
                 assert_eq!(frame.tab, tab);
                 return (count, history, frame.bytes);
+            }
+        }
+    }
+
+    /// Closes this client's side and waits for `gisd` to close its own, which
+    /// it does once it has read the close and stopped serving the client.
+    fn leave(mut self) {
+        self.stream.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.incoming.recv_timeout(left) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!(
+                        "gisd has not closed a client's connection within {WAIT:?} of its leaving"
+                    )
+                }
+            }
+        }
+        drop(self.gate.take());
+        if let Some(reader) = self.reader.take() {
+            reader.join().unwrap();
+        }
+    }
+
+    /// Sends `rows` with a new id and waits for its answer, feeding `mirror`
+    /// everything that comes meanwhile and the answer, for at most `WAIT`.
+    /// Gives the answer's frame.
+    fn rows_fed(&mut self, mirror: &mut Mirror, from: u64, count: u64) -> Vec<u8> {
+        let (id, tab) = (self.next_id, mirror.tab);
+        self.next_id += 1;
+        self.send(ClientMessage::Rows {
+            id,
+            tab,
+            from,
+            count,
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let next = self.next(left, "rows");
+            mirror.take(&next);
+            if let Incoming::Message(DaemonMessage::Rows { id: got, .. }) = next
+                && got == id
+            {
+                let frame = self.next(WAIT, "the rows' frame");
+                mirror.take(&frame);
+                match frame {
+                    Incoming::Frame(frame) if frame.tab == tab => return frame.bytes,
+                    other => panic!("rows is followed by {other:?}"),
+                }
             }
         }
     }
@@ -1217,4 +1270,108 @@ fn a_client_that_leaves_with_its_rows_answer_queued_leaves_no_thread() {
     threads_back_to(&gisd, before, "the client left");
     let (count, _, _) = within_2_seconds("rows once the client left", || closer.rows(tab, 0, 10));
     assert_eq!(count, 10);
+}
+
+/// The parent of `pid` while it runs; `None` when no process has that pid
+/// or it has ended and waits to be reaped.
+fn parent_of(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (written == size && info.pbi_status != libc::SZOMB).then_some(info.pbi_ppid)
+}
+
+/// GHO-26, criterion 1. The tree and every shell outlive the client that
+/// made them: a new client's `subscribe` gets the same tree, each pid in
+/// it is still `gisd`'s child, and the new pane's screen and scrollback
+/// are the ones the old client saw.
+#[test]
+fn a_new_client_finds_the_tree_and_shells_a_client_left() {
+    let mut gisd = Gisd::start("reopen");
+    let mut first = gisd.connect();
+    gisd.new_tab(&mut first);
+    gisd.new_tab(&mut first);
+    let tab = gisd.request(&mut first, "pane.split-right", json!({}))["tab"]
+        .as_u64()
+        .unwrap();
+    first.send(ClientMessage::Attach {
+        tab,
+        cols: 80,
+        rows: 24,
+    });
+    first.type_in(tab, "seq 1 300\r");
+    first.shows_row(&mut Mirror::new(tab), "300", |row| row == "300");
+    let before = gisd.tree(&mut first);
+
+    let window = &before.window;
+    assert_eq!(window.workspaces.len(), 2, "{before:?}");
+    let second = &window.workspaces[1];
+    assert_eq!(window.selected_workspace, Some(second.id), "{before:?}");
+    assert!(
+        matches!(
+            &second.root,
+            SplitTree::Split {
+                axis: Axis::Right,
+                ..
+            }
+        ),
+        "{before:?}"
+    );
+    let new_pane = second
+        .panes
+        .iter()
+        .find(|pane| pane.active_tab.0 == tab)
+        .unwrap_or_else(|| panic!("no pane shows tab {tab}: {before:?}"));
+    assert_eq!(second.focused_pane, new_pane.id, "{before:?}");
+    let pids = tab_pids(&before);
+    assert_eq!(pids.len(), 3, "{before:?}");
+
+    first.leave();
+
+    let mut next = gisd.connect();
+    next.send(ClientMessage::Subscribe);
+    let after = match next.next(WAIT, "the tree that answers subscribe") {
+        Incoming::Message(DaemonMessage::Tree { tree }) => tree,
+        other => panic!("subscribe is answered by {other:?}"),
+    };
+    assert_eq!(after, before, "the tree after the client left");
+    for (tab, pid) in pids {
+        assert_eq!(
+            parent_of(pid),
+            Some(gisd.process.id()),
+            "tab {tab}'s shell {pid} runs as gisd's child"
+        );
+    }
+
+    next.send(ClientMessage::Attach {
+        tab,
+        cols: 80,
+        rows: 24,
+    });
+    let mut mirror = Mirror::new(tab);
+    let deadline = Instant::now() + WAIT;
+    let mut screened = false;
+    while !(screened && mirror.rows().iter().any(|row| row == "300")) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let rows = mirror.rows();
+        let incoming = next.next(left, &format!("a screen holding 300, in {rows:?}"));
+        screened |=
+            matches!(incoming, Incoming::Message(DaemonMessage::Screen { tab: got }) if got == tab);
+        mirror.take(&incoming);
+    }
+
+    let rows = lines(&next.rows_fed(&mut mirror, 0, 10));
+    let at = |n: &str| rows.iter().position(|line| line == n);
+    assert!(
+        matches!((at("1"), at("2")), (Some(one), Some(two)) if one < two),
+        "rows from 0: {rows:?}"
+    );
 }
