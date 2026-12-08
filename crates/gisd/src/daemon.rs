@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
+use std::time::Duration;
 
 use gis_config::Config;
 use gis_core::actions::{self, ActionSpec, ArgKind, RunsIn};
@@ -16,6 +17,10 @@ use serde_json::{Map, Value, json};
 /// The size a shell starts at, until a client attaches and resizes it.
 const COLS: u16 = 80;
 const ROWS: u16 = 24;
+
+/// How long a tab's output stays quiet before its title, directory and
+/// branch are read again.
+const QUIET: Duration = Duration::from_millis(200);
 
 /// The live tree and one `Session` per terminal tab, shared by every connection.
 /// Sessions are handed out shared, so no call into one holds the lock, and
@@ -35,6 +40,11 @@ struct State {
     sessions: HashMap<TabId, Arc<Session>>,
     /// One per subscriber; a closed one leaves at the next change.
     subscribers: Vec<Arc<Mailbox>>,
+    /// The last ticket a refresh took.
+    refreshes: u64,
+    /// The ticket of the last refresh that set each tab's values; a tab
+    /// leaves with its session.
+    refreshed: HashMap<TabId, u64>,
 }
 
 impl Daemon {
@@ -47,6 +57,8 @@ impl Daemon {
                 tree: Tree::new(),
                 sessions: HashMap::new(),
                 subscribers: Vec::new(),
+                refreshes: 0,
+                refreshed: HashMap::new(),
             })),
         }
     }
@@ -154,13 +166,17 @@ impl Daemon {
     }
 
     /// Adds a terminal tab with `add`, which focuses it, and starts its shell
-    /// in `cwd`. A shell that cannot start puts the window back as it was,
-    /// so only the ids it spent show the attempt.
+    /// in `cwd`, with the shell's name as its title and `cwd` and its branch
+    /// as its workspace's, all in the one tree the change sends. A shell
+    /// that cannot start puts the window back as it was, so only the ids it
+    /// spent show the attempt.
     fn open(
         &self,
         cwd: &Path,
         add: impl FnOnce(&mut Tree) -> Result<(), TreeError>,
     ) -> Result<(WorkspaceId, PaneId, TabId), String> {
+        let title = program_name(&self.config.shell);
+        let (directory, branch) = place(cwd);
         let mut state = self.state();
         let before = state.tree.window.clone();
         add(&mut state.tree).map_err(tree_error)?;
@@ -171,6 +187,14 @@ impl Daemon {
                     .tree
                     .set_pid(ids.2, session.pid())
                     .expect("the tab was just added");
+                state
+                    .tree
+                    .set_tab_title(ids.2, &title)
+                    .expect("the tab was just added");
+                state
+                    .tree
+                    .set_directory(ids.0, Some(directory), branch)
+                    .expect("the tab's workspace is in the tree");
                 state.sessions.insert(ids.2, Arc::new(session));
                 Daemon::tree_changed(&mut state);
                 Ok(ids)
@@ -182,32 +206,108 @@ impl Daemon {
         }
     }
 
-    /// Takes tabs out of the tree with `close`, and their sessions out of
-    /// the state under the same lock, as a tab's drain thread relies on.
-    /// The sessions end after the lock is released, whoever else still
-    /// holds them: a closing shell has a grace period, and only this
-    /// request waits for it.
     fn close(
         &self,
         close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
     ) -> Result<Value, String> {
-        let closed = {
-            let mut state = self.state();
-            let closed = state.close(close).map_err(tree_error)?;
-            Daemon::tree_changed(&mut state);
-            closed
-        };
-        end(closed);
+        Daemon::close_tabs(&self.state, close).map_err(tree_error)?;
         Ok(json!({}))
     }
 
+    /// Takes tabs out of the tree with `close`, and their sessions out of
+    /// the state under the same lock, as a tab's drain thread relies on.
+    /// The sessions end after the lock is released, whoever else still
+    /// holds them: a closing shell has a grace period, and only the caller
+    /// waits for it. Then each tab the close focused is refreshed.
+    fn close_tabs(
+        state: &Mutex<State>,
+        close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
+    ) -> Result<(), TreeError> {
+        let (closed, moved) = {
+            let mut state = lock(state);
+            let focus_before = focus(&state.tree);
+            let closed = state.close(close)?;
+            Daemon::tree_changed(&mut state);
+            (closed, focus_moved(&focus_before, &focus(&state.tree)))
+        };
+        end(closed);
+        Daemon::refresh_each(state, moved);
+        Ok(())
+    }
+
     fn change(&self, action: &str, args: &Args) -> Result<Value, String> {
-        let mut state = self.state();
-        change_layout(&mut state.tree, action, args)
-            .ok_or_else(|| format!("gisd cannot run {action} yet"))?
-            .map_err(tree_error)?;
-        Daemon::tree_changed(&mut state);
+        let moved = {
+            let mut state = self.state();
+            let focus_before = focus(&state.tree);
+            change_layout(&mut state.tree, action, args)
+                .ok_or_else(|| format!("gisd cannot run {action} yet"))?
+                .map_err(tree_error)?;
+            Daemon::tree_changed(&mut state);
+            focus_moved(&focus_before, &focus(&state.tree))
+        };
+        Daemon::refresh_each(&self.state, moved);
         Ok(json!({}))
+    }
+
+    fn refresh_each(state: &Mutex<State>, tabs: Vec<TabId>) {
+        for tab in tabs {
+            Daemon::refresh(state, tab);
+        }
+    }
+
+    /// Sets `tab`'s title and, when it is its workspace's focused tab, the
+    /// workspace's directory and branch, and sends a tree when one of them
+    /// changed. It reads the session and runs `git` with no lock held, and
+    /// takes the state's lock only to take a ticket and to set the values.
+    /// A tab closed meanwhile is left alone. Of two refreshes of one tab,
+    /// the one that took its ticket later wins; the other sets nothing.
+    fn refresh(state: &Mutex<State>, tab: TabId) {
+        let (session, was_focused, ticket) = {
+            let mut state = lock(state);
+            let Some(session) = state.sessions.get(&tab).cloned() else {
+                return;
+            };
+            state.refreshes += 1;
+            let was_focused = focusing(&state.tree, tab).is_some();
+            (session, was_focused, state.refreshes)
+        };
+        let title = session.title();
+        let directory = was_focused.then(|| match session.cwd() {
+            Some(cwd) => {
+                let (directory, branch) = place(&cwd);
+                (Some(directory), branch)
+            }
+            None => (None, None),
+        });
+        // Whoever closed the tab has ended its session, so this drop ends
+        // and joins nothing.
+        drop(session);
+
+        let mut state = lock(state);
+        let state = &mut *state;
+        if !state.sessions.contains_key(&tab) {
+            return;
+        }
+        let last = state.refreshed.entry(tab).or_default();
+        if ticket < *last {
+            return;
+        }
+        *last = ticket;
+        let mut changed = state
+            .tree
+            .set_tab_title(tab, &title)
+            .expect("a tab with a session is in the tree");
+        if let Some((directory, branch)) = directory
+            && let Some(workspace) = focusing(&state.tree, tab)
+        {
+            changed |= state
+                .tree
+                .set_directory(workspace, directory, branch)
+                .expect("the workspace was just found");
+        }
+        if changed {
+            Daemon::tree_changed(state);
+        }
     }
 
     fn spawn(
@@ -249,6 +349,9 @@ impl State {
         close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
     ) -> Result<Vec<Arc<Session>>, TreeError> {
         let tabs = close(&mut self.tree)?;
+        for tab in &tabs {
+            self.refreshed.remove(tab);
+        }
         Ok(tabs
             .iter()
             .filter_map(|tab| self.sessions.remove(tab))
@@ -350,6 +453,67 @@ fn focused(tree: &Tree) -> Option<(WorkspaceId, PaneId, TabId)> {
     Some((workspace.id, pane.id, pane.active_tab))
 }
 
+/// `cwd` as the tree shows it, symbolic links resolved, and its branch.
+fn place(cwd: &Path) -> (String, Option<String>) {
+    let directory = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let branch = gis_git::branch(&directory);
+    (directory.to_string_lossy().into_owned(), branch)
+}
+
+/// A program's file name, a terminal's title until the program sets one,
+/// as `Session::title` gives it.
+fn program_name(program: &str) -> String {
+    let path = Path::new(program);
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The workspace whose focused tab is `tab`.
+fn focusing(tree: &Tree, tab: TabId) -> Option<WorkspaceId> {
+    tree.window
+        .workspaces
+        .iter()
+        .find(|workspace| {
+            workspace
+                .pane(workspace.focused_pane)
+                .is_some_and(|pane| pane.active_tab == tab)
+        })
+        .map(|workspace| workspace.id)
+}
+
+/// The selected workspace's focused tab, and every workspace's.
+fn focus(tree: &Tree) -> (Option<TabId>, Vec<TabId>) {
+    let each = tree
+        .window
+        .workspaces
+        .iter()
+        .filter_map(|workspace| Some(workspace.pane(workspace.focused_pane)?.active_tab))
+        .collect();
+    (focused(tree).map(|(_, _, tab)| tab), each)
+}
+
+/// The tabs an action focused: each workspace's focused tab that was not
+/// one before, and the selected workspace's when the action changed it.
+fn focus_moved(
+    (selected_before, before): &(Option<TabId>, Vec<TabId>),
+    (selected, after): &(Option<TabId>, Vec<TabId>),
+) -> Vec<TabId> {
+    let mut tabs: Vec<TabId> = after
+        .iter()
+        .filter(|tab| !before.contains(tab))
+        .copied()
+        .collect();
+    if let Some(tab) = *selected
+        && *selected_before != Some(tab)
+        && !tabs.contains(&tab)
+    {
+        tabs.push(tab);
+    }
+    tabs
+}
+
 /// Runs an action that changes only the tree's selection, focus, zoom,
 /// ratios or titles; `None` for any other.
 fn change_layout(tree: &mut Tree, action: &str, args: &Args) -> Option<Result<(), TreeError>> {
@@ -374,31 +538,39 @@ fn tree_error(err: TreeError) -> String {
     err.to_string()
 }
 
-/// Reads every event of a session as it comes, so no output queues in gisd.
-/// When the session's reader hangs up, after `Exited` or with the program
-/// unreaped, the thread closes the tab as `tab.close` does, unless it is
-/// closed already, and ends.
+/// Reads every event of a session as it comes, so no output queues in gisd
+/// longer than one refresh, and refreshes the tab once its output has been
+/// quiet for `QUIET`. When the session's reader hangs up, after `Exited` or
+/// with the program unreaped, the thread closes the tab as `tab.close`
+/// does, unless it is closed already, and ends.
 fn drain(tab: TabId, events: Receiver<SessionEvent>, state: Weak<Mutex<State>>) -> io::Result<()> {
     thread::Builder::new()
         .name(format!("gisd-tab-{}", tab.0))
         .spawn(move || {
-            for _ in events {}
+            let mut heard = false;
+            loop {
+                let event = if heard {
+                    events.recv_timeout(QUIET)
+                } else {
+                    events.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                };
+                match event {
+                    Ok(_) => heard = true,
+                    Err(RecvTimeoutError::Timeout) => {
+                        heard = false;
+                        let Some(state) = state.upgrade() else {
+                            return;
+                        };
+                        Daemon::refresh(&state, tab);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
             let Some(state) = state.upgrade() else {
                 return;
             };
-            let closed = {
-                let mut state = lock(&state);
-                if !state.sessions.contains_key(&tab) {
-                    return;
-                }
-                let closed = state
-                    .close(|tree| tree.tab_close(Some(tab)))
-                    .expect("a tab with a session is in the tree");
-                Daemon::tree_changed(&mut state);
-                closed
-            };
-            drop(state);
-            end(closed);
+            // An error names the tab: it is closed already.
+            let _ = Daemon::close_tabs(&state, |tree| tree.tab_close(Some(tab)));
         })
         .map(drop)
 }
@@ -1237,5 +1409,266 @@ mod tests {
                 }
             }
         }
+    }
+
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    /// The trees a subscriber on one end of a socket pair is sent.
+    struct Trees {
+        reader: BufReader<UnixStream>,
+        line: Vec<u8>,
+        _subscription: Subscription,
+    }
+
+    impl Trees {
+        /// The next tree, if one arrives within `within`.
+        fn next(&mut self, within: Duration) -> Option<Tree> {
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(within.max(Duration::from_millis(1))))
+                .unwrap();
+            match self.reader.read_until(b'\n', &mut self.line) {
+                Ok(0) => panic!("the subscriber's socket closed"),
+                Ok(_) => {
+                    let message = serde_json::from_slice(&self.line).unwrap();
+                    self.line.clear();
+                    match message {
+                        DaemonMessage::Tree { tree } => Some(tree),
+                        other => panic!("a subscriber was sent {other:?}"),
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
+                Err(err) => panic!("reading trees: {err}"),
+            }
+        }
+
+        /// The first tree within `within` that `wanted` accepts.
+        fn until(&mut self, within: Duration, what: &str, wanted: impl Fn(&Tree) -> bool) -> Tree {
+            let deadline = Instant::now() + within;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "no tree where {what} within {within:?}");
+                if let Some(tree) = self.next(left)
+                    && wanted(&tree)
+                {
+                    return tree;
+                }
+            }
+        }
+
+        /// How many trees arrive before none has for `quiet`.
+        fn count_until_quiet(&mut self, quiet: Duration) -> usize {
+            std::iter::from_fn(|| self.next(quiet)).count()
+        }
+    }
+
+    impl Test {
+        fn trees(&self) -> Trees {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let subscription = self.daemon.subscribe(theirs).unwrap();
+            let mut trees = Trees {
+                reader: BufReader::new(ours),
+                line: Vec::new(),
+                _subscription: subscription,
+            };
+            trees.next(Duration::from_secs(10)).expect("the tree now");
+            trees
+        }
+
+        /// Waits for the shell's prompt, then types `line` and a return.
+        fn type_line(&self, tab: TabId, line: &str) {
+            let session = self.daemon.session(tab).unwrap();
+            wait_for(Duration::from_secs(10), "the shell's prompt", || {
+                String::from_utf8_lossy(&session.terminal().screen_bytes().unwrap()).contains("% ")
+            });
+            session.write_input(format!("{line}\r").as_bytes()).unwrap();
+        }
+    }
+
+    /// A folder where `git init -b gis-test` ran, with git's config and
+    /// home of its own, by its canonical path.
+    fn repository(dir: &TempDir) -> String {
+        let repo = dir.0.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "gis-test"])
+            .current_dir(&repo)
+            .env("HOME", &dir.0)
+            .env("GIT_CONFIG_GLOBAL", dir.0.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        repo.canonicalize().unwrap().display().to_string()
+    }
+
+    fn workspace_shows(tree: &Tree, directory: &str, branch: Option<&str>) -> bool {
+        let workspace = &tree.window.workspaces[0];
+        workspace.directory.as_deref() == Some(directory) && workspace.branch.as_deref() == branch
+    }
+
+    fn title(tree: &Tree, tab: TabId) -> Option<&str> {
+        let tabs = tree
+            .window
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.panes)
+            .flat_map(|p| &p.tabs);
+        tabs.into_iter()
+            .find(|t| t.id == tab)
+            .map(|t| t.title.as_str())
+    }
+
+    /// Criterion 4's daemon: a subscriber, and the `workspace.new` shell in
+    /// a repository on branch `gis-test`, shown in a tree within 2 s.
+    fn in_repository() -> (Test, TempDir, String, Trees, TabId) {
+        let test = Test::new();
+        let dir = TempDir::new();
+        let repo = repository(&dir);
+        let mut trees = test.trees();
+        let tab = test.tab("workspace.new");
+        test.type_line(tab, &format!("cd '{repo}'"));
+        trees.until(
+            Duration::from_secs(2),
+            &format!("the workspace is in {repo} on gis-test and the tab is zsh"),
+            |tree| {
+                workspace_shows(tree, &repo, Some("gis-test")) && title(tree, tab) == Some("zsh")
+            },
+        );
+        (test, dir, repo, trees, tab)
+    }
+
+    #[test]
+    fn refresh_criterion_4_a_workspace_shows_its_shells_directory_branch_and_title() {
+        in_repository();
+    }
+
+    #[test]
+    fn refresh_criterion_5_titles_arrive_once_output_is_quiet() {
+        let (test, _dir, _repo, mut trees, tab) = in_repository();
+        test.type_line(tab, r"printf '\e]2;gis title\a'");
+        trees.until(Duration::from_secs(2), "the title is gis title", |tree| {
+            title(tree, tab) == Some("gis title")
+        });
+
+        test.type_line(tab, "true");
+        assert_eq!(
+            trees.next(Duration::from_secs(1)),
+            None,
+            "a tree after true"
+        );
+
+        test.type_line(
+            tab,
+            r"for i in {1..100}; do printf '\e]2;t%d\a' $i; sleep 0.01; done",
+        );
+        let started = Instant::now();
+        let mut count = 0;
+        loop {
+            let left = Duration::from_secs(10).saturating_sub(started.elapsed());
+            let tree = trees.next(left).expect("t100 within 10 s");
+            count += 1;
+            if title(&tree, tab) == Some("t100") {
+                break;
+            }
+        }
+        count += trees.count_until_quiet(Duration::from_secs(1));
+        assert!(count <= 3, "{count} trees for 100 titles");
+    }
+
+    /// Criterion 6's set-up: a second tab, focused, whose shell is in `/usr`.
+    fn second_tab_in_usr() -> (Test, TempDir, String, Trees, TabId, TabId) {
+        let (test, dir, repo, mut trees, first) = in_repository();
+        let second = test.tab("tab.new-terminal");
+        test.type_line(second, "cd /usr");
+        trees.until(
+            Duration::from_secs(2),
+            "the workspace is in /usr, no branch",
+            |tree| workspace_shows(tree, "/usr", None),
+        );
+        (test, dir, repo, trees, first, second)
+    }
+
+    #[test]
+    fn refresh_criterion_6_the_workspace_follows_its_focused_tab() {
+        let (test, _dir, repo, mut trees, first, _second) = second_tab_in_usr();
+        test.ok("tab.select", json!({"tab": first.0}));
+        trees.until(
+            Duration::from_secs(2),
+            "the workspace is back on gis-test",
+            |tree| workspace_shows(tree, &repo, Some("gis-test")),
+        );
+    }
+
+    #[test]
+    fn a_focused_shell_that_exits_hands_the_workspace_to_the_tab_now_focused() {
+        let (test, _dir, repo, mut trees, _first, second) = second_tab_in_usr();
+        test.type_line(second, "exit");
+        trees.until(
+            Duration::from_secs(2),
+            "the second tab is gone and the workspace is back on gis-test",
+            |tree| title(tree, second).is_none() && workspace_shows(tree, &repo, Some("gis-test")),
+        );
+    }
+
+    #[test]
+    fn refresh_criterion_7_a_stuck_subscriber_holds_up_no_close() {
+        let test = Arc::new(Test::new());
+        let mut trees = test.trees();
+        let (_stuck, theirs) = UnixStream::pair().unwrap();
+        let _stuck_subscription = test.daemon.subscribe(theirs).unwrap();
+        let tab = test.tab("workspace.new");
+        let pid = test.pid(tab);
+
+        test.type_line(
+            tab,
+            r"for i in {11..26}; do printf '\e]2;%d%s\a' $i ${(l:998::x:)}; sleep 0.25; done",
+        );
+        let last = format!("26{}", "x".repeat(998));
+        trees.until(Duration::from_secs(30), "the last long title", |tree| {
+            title(tree, tab) == Some(last.as_str())
+        });
+
+        let closing = Arc::clone(&test);
+        let closed = thread::spawn(move || closing.ok("tab.close", json!({"tab": tab.0})));
+        wait_for(Duration::from_secs(2), "the shell exits", || !running(pid));
+        assert_eq!(closed.join().unwrap(), json!({}));
+        let tree = trees
+            .next(Duration::from_secs(2))
+            .expect("a tree after the close");
+        assert_eq!(title(&tree, tab), None, "the closed tab is in {tree:?}");
+    }
+
+    #[test]
+    fn a_refresh_sets_nothing_for_a_closed_tab_or_after_a_later_refresh() {
+        let test = Test::new();
+        let first = test.tab("workspace.new");
+        let second = test.tab("tab.new-terminal");
+        test.ok("tab.close", json!({"tab": first.0}));
+        let mailbox = test.mailbox();
+        Daemon::refresh(&test.daemon.state, first);
+        assert_eq!(sent(&mailbox), None, "a tree for a closed tab");
+        assert!(!test.daemon.state().refreshed.contains_key(&first));
+
+        {
+            let mut state = test.daemon.state();
+            state.tree.set_tab_title(second, "older").unwrap();
+            state.refreshed.insert(second, u64::MAX);
+        }
+        Daemon::refresh(&test.daemon.state, second);
+        assert_eq!(title(&test.tree(), second), Some("older"));
+        assert_eq!(sent(&mailbox), None, "a tree from a refresh that lost");
+
+        test.daemon.state().refreshed.insert(second, 0);
+        Daemon::refresh(&test.daemon.state, second);
+        assert_eq!(title(&test.tree(), second), Some("zsh"));
+        assert_eq!(
+            sent(&mailbox).map(|tree| title(&tree, second).map(str::to_owned)),
+            Some(Some("zsh".to_owned()))
+        );
+
+        test.ok("tab.close", json!({}));
+        assert!(test.daemon.state().refreshed.is_empty());
     }
 }
