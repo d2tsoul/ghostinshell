@@ -15,6 +15,7 @@ use crate::terminal_view::{Feed, TerminalView};
 
 /// The window's root: the tab it was started on, or why there is none.
 pub struct RootView {
+    config: Config,
     connection: Option<Connection>,
     /// Why there is no terminal, or why the connection ended.
     message: Option<SharedString>,
@@ -29,15 +30,21 @@ struct Connection {
 }
 
 impl RootView {
-    /// Shows `tab` over `client`, the connection the app writes to, fed by
-    /// `inbox`, the reader of a clone of it.
-    pub fn new(client: Client, tab: TabId, inbox: DaemonInbox, cx: &mut Context<Self>) -> RootView {
+    /// Shows `tab` with `config` over `client`, the connection the app
+    /// writes to, fed by `inbox`, the reader of a clone of it.
+    pub fn new(
+        config: Config,
+        client: Client,
+        tab: TabId,
+        inbox: DaemonInbox,
+        cx: &mut Context<Self>,
+    ) -> RootView {
         let client = Rc::new(client);
-        let terminal = match TerminalView::new(tab, Rc::clone(&client), Config::default()) {
+        let terminal = match TerminalView::new(tab, Rc::clone(&client), config.clone()) {
             Ok(terminal) => cx.new(|_| terminal),
             Err(err) => {
                 let _ = client.shutdown();
-                return RootView::failed(format!("cannot make a terminal: {err}"));
+                return RootView::failed(config, format!("cannot make a terminal: {err}"));
             }
         };
         let reading = cx.spawn(async move |this, cx| {
@@ -54,6 +61,7 @@ impl RootView {
             }
         });
         RootView {
+            config,
             connection: Some(Connection {
                 client,
                 tab,
@@ -66,12 +74,17 @@ impl RootView {
     }
 
     /// Shows `error`: why the app has no connection to `gisd`.
-    pub fn failed(error: String) -> RootView {
+    pub fn failed(config: Config, error: String) -> RootView {
         RootView {
+            config,
             connection: None,
             message: Some(error.into()),
             drawn: TextLayout::default(),
         }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// Takes one thing the reader handed over.
@@ -148,6 +161,7 @@ async fn yield_now() {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use gis_config::Config;
     use gis_core::tree::TabId;
     use gis_proto::ClientMessage;
     use gpui_kit::test::TestWindowExt;
@@ -159,9 +173,12 @@ mod tests {
     use crate::reader::{ReaderWatch, read_daemon};
     use crate::terminal_view::tests::{draw, run_until, window_size};
 
-    /// A `RootView` on tab 3 of `daemon`, attached, its reader blocked reading.
+    /// A `RootView` with `config` on tab 3 of `daemon`, in a window sized for
+    /// 80 by 24 cells of the default font, attached, its reader blocked
+    /// reading.
     fn attached(
         daemon: &FakeDaemon,
+        config: Config,
         cx: &mut TestAppContext,
     ) -> (WindowHandle<RootView>, ReaderWatch) {
         cx.executor().allow_parking();
@@ -170,7 +187,7 @@ mod tests {
         let inbox = read_daemon(client).unwrap();
         let watch = inbox.watch();
         let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
-            RootView::new(writer, TabId(3), inbox, cx)
+            RootView::new(config, writer, TabId(3), inbox, cx)
         });
         draw(window, cx);
         daemon.wait_for("attach", |received| {
@@ -184,7 +201,7 @@ mod tests {
     #[gpui_kit::test]
     fn closing_the_window_ends_the_connection_and_the_reader(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::start("root-close", empty_tree(), json!({}));
-        let (window, watch) = attached(&daemon, cx);
+        let (window, watch) = attached(&daemon, Config::default(), cx);
         assert!(!watch.ended());
 
         cx.update_window(window.into(), |_, window, _| window.remove_window())
@@ -204,7 +221,7 @@ mod tests {
     #[gpui_kit::test]
     fn a_daemon_that_goes_away_is_named(cx: &mut TestAppContext) {
         let daemon = FakeDaemon::start("root-gone", empty_tree(), json!({}));
-        let (window, _) = attached(&daemon, cx);
+        let (window, _) = attached(&daemon, Config::default(), cx);
         daemon.close();
         run_until(window, cx, "the closed connection named", |cx| {
             window
@@ -217,8 +234,35 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn criterion_7_a_larger_font_size_attaches_with_fewer_cols(cx: &mut TestAppContext) {
+        let mut cols = Vec::new();
+        for (name, font_size) in [("root-font-13", 13.0), ("root-font-26", 26.0)] {
+            let daemon = FakeDaemon::start(name, empty_tree(), json!({}));
+            let config = Config {
+                font_size,
+                ..Config::default()
+            };
+            let (window, _) = attached(&daemon, config, cx);
+            let attach = daemon
+                .received()
+                .into_iter()
+                .find_map(|received| match received {
+                    Received::Message(ClientMessage::Attach { cols, .. }) => Some(cols),
+                    _ => None,
+                });
+            cols.push(attach.unwrap());
+            cx.update_window(window.into(), |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert!(cols[1] < cols[0], "attached with cols {cols:?}");
+    }
+
+    #[gpui_kit::test]
     fn draws_the_error(cx: &mut TestAppContext) {
-        let window = cx.add_window(|_, _| RootView::failed("no gisd at /nowhere/gisd".into()));
+        let window = cx.add_window(|_, _| {
+            RootView::failed(Config::default(), "no gisd at /nowhere/gisd".into())
+        });
         cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
             .unwrap();
         let text = window.read_with(cx, |view, _| view.drawn.text()).unwrap();

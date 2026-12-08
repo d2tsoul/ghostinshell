@@ -310,7 +310,7 @@ pub(crate) mod tests {
         let inbox = read_daemon(client).unwrap();
         let watch = inbox.watch();
         let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
-            RootView::new(writer, TabId(3), inbox, cx)
+            RootView::new(Config::default(), writer, TabId(3), inbox, cx)
         });
         let row_0 = |cx: &mut TestAppContext| {
             window
