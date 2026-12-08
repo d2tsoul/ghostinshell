@@ -11,7 +11,5 @@ gis-core = { path = "../gis-core" }
 gis-git = { path = "../gis-git" }
 gis-proto = { path = "../gis-proto" }
 gis-term = { path = "../gis-term" }
-serde_json.workspace = true
-
-[dev-dependencies]
 libc.workspace = true
+serde_json.workspace = true

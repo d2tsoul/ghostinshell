@@ -37,6 +37,8 @@ pub enum ClientError {
     Protocol(String),
     /// The daemon answered with a `result` error.
     Daemon(String),
+    /// The daemon answered `hello` with `refused`; holds its reason.
+    Refused(String),
 }
 
 impl fmt::Display for ClientError {
@@ -47,6 +49,7 @@ impl fmt::Display for ClientError {
             }
             ClientError::Io(err) => write!(f, "gisd connection failed: {err}"),
             ClientError::Protocol(reason) | ClientError::Daemon(reason) => f.write_str(reason),
+            ClientError::Refused(reason) => write!(f, "gisd refused this connection: {reason}"),
         }
     }
 }
@@ -55,7 +58,7 @@ impl std::error::Error for ClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ClientError::NoDaemon { source, .. } | ClientError::Io(source) => Some(source),
-            ClientError::Protocol(_) | ClientError::Daemon(_) => None,
+            ClientError::Protocol(_) | ClientError::Daemon(_) | ClientError::Refused(_) => None,
         }
     }
 }
@@ -102,6 +105,9 @@ impl Client {
                 version,
                 pid,
             },
+            Some(Incoming::Message(DaemonMessage::Refused { reason })) => {
+                return Err(ClientError::Refused(reason));
+            }
             None => {
                 return Err(ClientError::Protocol(format!(
                     "gisd on {} closed the connection before hello",
