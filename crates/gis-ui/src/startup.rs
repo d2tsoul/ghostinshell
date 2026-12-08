@@ -1,6 +1,16 @@
+use gis_config::{Config, config_dir, load_config};
 use gis_core::tree::{TabId, Tree};
 use gis_proto::{Client, ClientError};
 use serde_json::{Map, Value};
+
+/// The config the app runs on: the file read once at start, or on an error
+/// written to stderr, `Config::default()`.
+pub fn startup_config() -> Config {
+    load_config(&config_dir()).unwrap_or_else(|err| {
+        eprintln!("ghostinshell: {err}");
+        Config::default()
+    })
+}
 
 /// The tab the window shows at start: the active tab of the selected
 /// workspace's focused pane. A daemon holding no workspace is asked for one

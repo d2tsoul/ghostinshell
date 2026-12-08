@@ -14,8 +14,13 @@ use gis_config::Config;
 use crate::daemon::Daemon;
 
 fn main() -> ExitCode {
+    let config = gis_config::load_config(&gis_config::config_dir()).unwrap_or_else(|err| {
+        eprintln!("gisd: {err}");
+        Config::default()
+    });
+    eprintln!("socket.access {}", config.socket.access);
     let path = gis_proto::socket_path();
-    let daemon = Arc::new(Daemon::new(&path, Config::default()));
+    let daemon = Arc::new(Daemon::new(&path, config));
     match bind(&path) {
         Ok(listener) => {
             server::run(listener, daemon);
