@@ -997,6 +997,7 @@ pub(crate) mod tests {
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree, tree_on};
     use crate::reader::{WAITING_LIMIT, read_daemon};
     use crate::root_view::{Link, RootView};
+    use crate::sidebar::SIDEBAR_WIDTH;
     use crate::startup::open_app_window;
     use crate::startup::tests::app_window;
     use crate::tab_bar::TAB_BAR_HEIGHT;
@@ -1017,11 +1018,14 @@ pub(crate) mod tests {
         )
     }
 
-    /// A window whose one pane holds `cols` by `rows` cells below its tab
-    /// bar and inside its 1 px border.
+    /// A window whose one pane, right of the sidebar, holds `cols` by
+    /// `rows` cells below its tab bar and inside its 1 px border.
     pub(crate) fn pane_window_size(cols: u16, rows: u16, cx: &TestAppContext) -> Size<Pixels> {
         let cells = window_size(cols, rows, cx);
-        size(cells.width + px(2.), cells.height + px(2. + TAB_BAR_HEIGHT))
+        size(
+            cells.width + px(SIDEBAR_WIDTH + 2.),
+            cells.height + px(2. + TAB_BAR_HEIGHT),
+        )
     }
 
     pub(crate) fn draw(window: impl Into<AnyWindowHandle>, cx: &mut TestAppContext) {
@@ -1585,7 +1589,7 @@ pub(crate) mod tests {
 
     fn wheel(window: WindowHandle<RootView>, delta: ScrollDelta, cx: &mut TestAppContext) {
         VisualTestContext::from_window(window.into(), cx).simulate_event(ScrollEvent {
-            position: point(px(40.), px(40.)),
+            position: point(px(SIDEBAR_WIDTH + 40.), px(40.)),
             delta,
             ..Default::default()
         });
@@ -1812,7 +1816,7 @@ pub(crate) mod tests {
         let under = composing[0].bounds;
         let top = px(1. + TAB_BAR_HEIGHT);
         let (left, row_23, row_24) = (
-            px(1.).scale(scale).0,
+            px(SIDEBAR_WIDTH + 1.).scale(scale).0,
             (top + cell.height * 23.).scale(scale).0,
             (top + cell.height * 24.).scale(scale).0,
         );
@@ -2047,7 +2051,7 @@ pub(crate) mod tests {
         });
 
         VisualTestContext::from_window(window, cx).simulate_event(ScrollEvent {
-            position: point(px(40.), px(40.)),
+            position: point(px(SIDEBAR_WIDTH + 40.), px(40.)),
             delta: lines(10.),
             ..Default::default()
         });

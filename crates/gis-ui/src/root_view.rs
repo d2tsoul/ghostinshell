@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::mem;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::task::Poll;
@@ -23,6 +24,7 @@ use crate::command_palette::{CommandPalette, PaletteEvent};
 use crate::hotkeys::{Route, catalog_keymap, route, stroke_text};
 use crate::pane_view::PaneView;
 use crate::reader::{DaemonInbox, FromDaemon};
+use crate::sidebar::{Sidebar, home_folder, sidebar_rows};
 use crate::terminal_view::{Feed, TerminalView, WRITE_TIMEOUT};
 use crate::workspace_view::{WorkspaceView, panes_on_screen};
 
@@ -30,8 +32,10 @@ use crate::workspace_view::{WorkspaceView, panes_on_screen};
 /// the purpose of, to name it in an error. *First value.*
 const SENT_LIMIT: usize = 64;
 
-/// The window's root: the selected workspace of the tree `gisd` sends, the
-/// tab it was made with until the first tree, or why there is none.
+/// The window's root: while connected, the sidebar of the tree's workspaces
+/// on the left and right of it the selected workspace, the tab it was made
+/// with until the first tree, or that there is none; otherwise why there is
+/// no connection.
 pub struct RootView {
     config: Config,
     connection: Option<Connection>,
@@ -73,9 +77,12 @@ struct Connection {
     /// has a view.
     focused: Option<TabId>,
     workspace: Entity<WorkspaceView>,
-    /// The actions the workspace view asks for, taken from the first draw
-    /// on, when there is a window to run them in.
-    actions: Option<Subscription>,
+    sidebar: Entity<Sidebar>,
+    /// The home folder, from `HOME` when the view was made.
+    home: Option<PathBuf>,
+    /// The actions the workspace view and the sidebar ask for, taken from
+    /// the first draw on, when there is a window to run them in.
+    actions: Option<[Subscription; 2]>,
     _reading: Task<()>,
 }
 
@@ -132,6 +139,7 @@ impl RootView {
             workspace.show_pane(alone, cx);
             workspace
         });
+        let sidebar = cx.new(|_| Sidebar::new(config.theme.clone()));
         let reading = cx.spawn(async move |this, cx| {
             while let Some(batch) = inbox.next_batch().await {
                 let shown = this.update(cx, |root, cx| {
@@ -151,6 +159,8 @@ impl RootView {
             views: vec![(tab, terminal)],
             focused: Some(tab),
             workspace,
+            sidebar,
+            home: home_folder(std::env::var_os("HOME")),
             actions: None,
             _reading: reading,
         };
@@ -393,6 +403,10 @@ impl RootView {
         }
         connection.show(workspace, panes, cx);
         drop(kept);
+        let rows = sidebar_rows(&tree, connection.home.as_deref());
+        connection
+            .sidebar
+            .update(cx, |sidebar, cx| sidebar.show(rows, cx));
         if connection.focused != focused {
             connection.focused = focused;
             self.refocus = true;
@@ -416,7 +430,7 @@ impl RootView {
 }
 
 /// The workspace a tree shows: the selected one, or with none the first.
-fn selected(tree: &Tree) -> Option<&Workspace> {
+pub(crate) fn selected(tree: &Tree) -> Option<&Workspace> {
     let window = &tree.window;
     window
         .selected_workspace
@@ -604,13 +618,22 @@ impl Render for RootView {
         if let Some(connection) = &mut self.connection
             && connection.actions.is_none()
         {
-            connection.actions = Some(cx.subscribe_in(
-                &connection.workspace,
-                window,
-                |root, _, event: &RunAction, window, cx| {
-                    root.run_action(event.action, event.args.clone(), window, cx)
-                },
-            ));
+            connection.actions = Some([
+                cx.subscribe_in(
+                    &connection.workspace,
+                    window,
+                    |root, _, event: &RunAction, window, cx| {
+                        root.run_action(event.action, event.args.clone(), window, cx)
+                    },
+                ),
+                cx.subscribe_in(
+                    &connection.sidebar,
+                    window,
+                    |root, _, event: &RunAction, window, cx| {
+                        root.run_action(event.action, event.args.clone(), window, cx)
+                    },
+                ),
+            ]);
         }
         if self.palette.is_none() && (self.refocus || window.focused(cx).is_none()) {
             self.refocus = false;
@@ -642,14 +665,24 @@ impl Render for RootView {
             },
             (message, _) => Some(message.clone().unwrap_or_default()),
         };
-        let root = match (text, &self.connection) {
-            (Some(text), _) => {
-                let text = StyledText::new(text);
-                self.drawn = text.layout().clone();
-                root.p_4().child(text)
-            }
-            (None, Some(connection)) => root.child(connection.workspace.clone()),
-            (None, None) => root,
+        let text = text.map(|text| {
+            let text = StyledText::new(text);
+            self.drawn = text.layout().clone();
+            div().p_4().child(text)
+        });
+        let root = match (&self.message, &self.connection) {
+            (None, Some(connection)) => root.flex().child(connection.sidebar.clone()).child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .map(|area| match text {
+                        Some(text) => area.child(text),
+                        None => area.child(connection.workspace.clone()),
+                    }),
+            ),
+            _ => root.children(text),
         };
         root.children(self.palette.clone())
     }
@@ -692,6 +725,7 @@ mod tests {
     use crate::command_palette::tests::mouse_down;
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, tree_on};
     use crate::reader::{ReaderWatch, read_daemon};
+    use crate::sidebar::{SIDEBAR_WIDTH, Sidebar};
     use crate::startup::open_app_window;
     use crate::startup::tests::app_window;
     use crate::tab_bar::TAB_BAR_HEIGHT;
@@ -822,7 +856,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "cmd-k");
         let click = MouseDownEvent {
             button: MouseButton::Left,
-            position: point(px(10.), px(40.)),
+            position: point(px(SIDEBAR_WIDTH + 10.), px(40.)),
             modifiers: Modifiers::none(),
             click_count: 1,
             first_mouse: false,
@@ -1253,9 +1287,19 @@ mod tests {
 
     impl Panes {
         /// A `RootView` made on `tab` of a `FakeDaemon` serving `tree`, in a
-        /// 1000 by 600 window, given the first tree before its first draw,
-        /// then drawn.
+        /// 1200 by 600 window, its workspace 1000 by 600 right of the
+        /// sidebar, given the first tree before its first draw, then drawn.
         fn open(name: &str, tree: &Tree, tab: u64, cx: &mut TestAppContext) -> Panes {
+            Panes::open_with(name, tree, tab, Config::default(), cx)
+        }
+
+        fn open_with(
+            name: &str,
+            tree: &Tree,
+            tab: u64,
+            config: Config,
+            cx: &mut TestAppContext,
+        ) -> Panes {
             cx.executor().allow_parking();
             let daemon = FakeDaemon::start(name, serde_json::to_value(tree).unwrap(), json!({}));
             let client = daemon.connect();
@@ -1263,8 +1307,8 @@ mod tests {
             let test_writer = client.try_clone().unwrap();
             let inbox = read_daemon(client).unwrap();
             let opening = cx.update(|cx| {
-                open_app_window(Some(size(px(1000.), px(600.))), cx, move |_, cx| {
-                    cx.new(|cx| RootView::new(Config::default(), writer, TabId(tab), inbox, cx))
+                open_app_window(Some(size(px(1200.), px(600.))), cx, move |_, cx| {
+                    cx.new(|cx| RootView::new(config, writer, TabId(tab), inbox, cx))
                 })
             });
             let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
@@ -1401,6 +1445,32 @@ mod tests {
             let view = self.view(tab, cx);
             view.read_with(cx, |view, _| view.grid().row_text(0).trim_end().to_owned())
         }
+
+        fn sidebar(&self, cx: &TestAppContext) -> Entity<Sidebar> {
+            self.root.read_with(cx, |root, _| {
+                root.connection.as_ref().unwrap().sidebar.clone()
+            })
+        }
+
+        /// The lines each row on screen laid out at the last draw, by
+        /// workspace id.
+        fn rows_drawn(&self, cx: &TestAppContext) -> Vec<(u64, Vec<String>)> {
+            self.sidebar(cx).read_with(cx, |sidebar, _| sidebar.drawn())
+        }
+
+        /// Every line the sidebar laid out at the last draw.
+        fn sidebar_text(&self, cx: &TestAppContext) -> Vec<String> {
+            self.rows_drawn(cx)
+                .into_iter()
+                .flat_map(|(_, lines)| lines)
+                .collect()
+        }
+
+        /// The bounds of workspace `id`'s row, if drawn.
+        fn row(&self, id: u64, cx: &mut TestAppContext) -> Option<Bounds<Pixels>> {
+            let selector: &'static str = Box::leak(format!("workspace-{id}").into_boxed_str());
+            VisualTestContext::from_window(self.window, cx).debug_bounds(selector)
+        }
     }
 
     /// Bounds as whole pixels: x, y, width, height.
@@ -1457,10 +1527,10 @@ mod tests {
     }
 
     /// The cells of the pane `RootView` shows its tab in until the first
-    /// tree: the whole 1000 by 600 window.
+    /// tree: the whole 1000 by 600 right of the sidebar.
     fn window_cells(cx: &TestAppContext) -> (u16, u16) {
         cells(
-            Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(600.))),
+            Bounds::new(point(px(SIDEBAR_WIDTH), px(0.)), size(px(1000.), px(600.))),
             cx,
         )
     }
@@ -1509,9 +1579,9 @@ mod tests {
     #[gpui_kit::test]
     fn criterion_1_panes_are_drawn_at_their_ratios(cx: &mut TestAppContext) {
         let panes = Panes::open("panes-ratios", &three_panes(), VIM, cx);
-        assert_eq!(whole(panes.bounds("pane-10", cx)), (0, 0, 300, 600));
-        assert_eq!(whole(panes.bounds("pane-20", cx)), (300, 0, 700, 300));
-        assert_eq!(whole(panes.bounds("pane-30", cx)), (300, 300, 700, 300));
+        assert_eq!(whole(panes.bounds("pane-10", cx)), (200, 0, 300, 600));
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (500, 0, 700, 300));
+        assert_eq!(whole(panes.bounds("pane-30", cx)), (500, 300, 700, 300));
     }
 
     #[gpui_kit::test]
@@ -1549,7 +1619,7 @@ mod tests {
         });
         panes.tree(&zoomed, cx);
         panes.draw(cx);
-        assert_eq!(whole(panes.bounds("pane-20", cx)), (0, 0, 1000, 600));
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (200, 0, 1000, 600));
         let full = size_of("pane-20", &panes, cx);
         assert_eq!(
             by_tab(panes.news()),
@@ -1626,7 +1696,7 @@ mod tests {
         );
         assert!(filled(vim, theme.tab_active));
         assert!(!filled(zsh, theme.tab_active));
-        let window = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(600.))).scale(scale);
+        let window = Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(600.))).scale(scale);
         let full: Vec<_> = quads.iter().filter(|quad| quad.bounds == window).collect();
         assert_eq!(
             full.len(),
@@ -1687,9 +1757,9 @@ mod tests {
             by_tab(panes.news()),
             [attach(VIM, a), resize(B_TAB, b), attach(C_TAB, c)]
         );
-        assert_eq!(whole(panes.bounds("pane-10", cx)), (0, 0, 300, 600));
-        assert_eq!(whole(panes.bounds("pane-20", cx)), (300, 0, 700, 300));
-        assert_eq!(whole(panes.bounds("pane-30", cx)), (300, 300, 700, 300));
+        assert_eq!(whole(panes.bounds("pane-10", cx)), (200, 0, 300, 600));
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (500, 0, 700, 300));
+        assert_eq!(whole(panes.bounds("pane-30", cx)), (500, 300, 700, 300));
 
         for (tab, bytes) in [(99, &b"nowhere"[..]), (C_TAB, b"c only")] {
             panes.daemon.send_frame(&Frame {
@@ -1935,7 +2005,7 @@ mod tests {
             B,
         )]);
         let mut panes = Panes::open("panes-empty-pane", &tree, VIM, cx);
-        assert_eq!(whole(panes.bounds("pane-20", cx)), (500, 0, 500, 600));
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (700, 0, 500, 600));
         assert_eq!(panes.views(cx), [VIM]);
         assert_eq!(panes.focus(cx), "root");
         let a = cells(panes.bounds("pane-10", cx), cx);
@@ -2600,5 +2670,340 @@ mod tests {
         }
         assert_eq!(shell.clipboard(cx).as_deref(), Some("hello"));
         assert_eq!(shell.frames(), [b"hello".to_vec()]);
+    }
+
+    const W1_TAB: u64 = 11;
+    const W2_TAB: u64 = 21;
+
+    /// The test's home folder, as `RootView` reads it.
+    fn home() -> String {
+        std::env::var("HOME").expect("the sidebar tests need HOME")
+    }
+
+    /// Criterion 1's tree: W1 `api` in `~/code/api` on `main`, its pane 10
+    /// on tab 11; W2 `Workspace 2`, no directory or branch, its pane 20 on
+    /// tab 21; W2 selected.
+    fn two_workspaces() -> Tree {
+        let mut w1 = workspace(1, leaf(10), vec![pane(10, &[(W1_TAB, "zsh")], W1_TAB)], 10);
+        w1.title = "api".into();
+        w1.directory = Some(format!("{}/code/api", home()));
+        w1.branch = Some("main".into());
+        let w2 = workspace(2, leaf(20), vec![pane(20, &[(W2_TAB, "zsh")], W2_TAB)], 20);
+        let mut tree = tree_of(vec![w1, w2]);
+        tree.window.selected_workspace = Some(WorkspaceId(2));
+        tree
+    }
+
+    fn selecting(tree: &Tree, id: u64) -> Tree {
+        let mut tree = tree.clone();
+        tree.window.selected_workspace = Some(WorkspaceId(id));
+        tree
+    }
+
+    fn holds(lines: &[String], line: &str) -> bool {
+        lines.iter().any(|drawn| drawn == line)
+    }
+
+    #[gpui_kit::test]
+    fn criterion_3_the_sidebar_is_left_of_the_workspace_from_the_first_attach(
+        cx: &mut TestAppContext,
+    ) {
+        let mut panes = Panes::open("sidebar-layout", &two_workspaces(), W2_TAB, cx);
+        assert_eq!(whole(panes.bounds("sidebar", cx)), (0, 0, 200, 600));
+        let pane = panes.bounds("pane-20", cx);
+        assert_eq!(whole(pane), (200, 0, 1000, 600));
+        assert_eq!(
+            panes.news(),
+            [ClientMessage::Subscribe, attach(W2_TAB, cells(pane, cx))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn criterion_4_rows_draw_their_text_on_the_configs_sidebar_colours(cx: &mut TestAppContext) {
+        let mut config = Config::default();
+        config.theme.sidebar_background = Rgb::hex(0x102030);
+        config.theme.sidebar_selected = Rgb::hex(0x405060);
+        let theme = config.theme.clone();
+        let panes = Panes::open_with("sidebar-colours", &two_workspaces(), W2_TAB, config, cx);
+        let text = panes.sidebar_text(cx);
+        for line in ["api", "~/code/api", "main", "Workspace 2"] {
+            assert!(holds(&text, line), "{line:?} not in {text:?}");
+        }
+
+        let (quads, scale) = quads(panes.window, cx);
+        let at = |bounds: Bounds<Pixels>| -> Vec<Background> {
+            let bounds = bounds.scale(scale);
+            quads
+                .iter()
+                .filter(|quad| quad.bounds == bounds)
+                .map(|quad| quad.background)
+                .collect()
+        };
+        let sidebar = panes.bounds("sidebar", cx);
+        let (w1, w2) = (panes.row(1, cx).unwrap(), panes.row(2, cx).unwrap());
+        assert_eq!(at(sidebar), [hsla(theme.sidebar_background).into()]);
+        assert_eq!(at(w2), [hsla(theme.sidebar_selected).into()]);
+        assert_eq!(at(w1), []);
+        let window = Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(600.)));
+        assert_eq!(at(window).len(), 1, "only gpui-kit's Root fills the window");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_5_a_click_on_a_row_sends_workspace_select_and_nothing_else(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = two_workspaces();
+        let mut panes = Panes::open("sidebar-click", &tree, W2_TAB, cx);
+        panes.news();
+        let pane = cells(panes.bounds("pane-20", cx), cx);
+        click(panes.window, center(panes.row(1, cx).unwrap()), cx);
+        let news = panes.news();
+        assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(asked(&news), [request("workspace.select", "workspace", 1)]);
+        assert_eq!(panes.focus(cx), "tab 21");
+        let marks = |panes: &Panes, cx: &TestAppContext| {
+            panes.sidebar(cx).read_with(cx, |sidebar, _| {
+                let marks: Vec<bool> = sidebar.rows().iter().map(|row| row.selected).collect();
+                marks
+            })
+        };
+        assert_eq!(
+            marks(&panes, cx),
+            [false, true],
+            "the click changed the rows"
+        );
+        assert_eq!(panes.views(cx), [W2_TAB]);
+
+        panes.tree(&selecting(&tree, 1), cx);
+        panes.draw(cx);
+        assert_eq!(by_tab(panes.news()), [attach(W1_TAB, pane), detach(W2_TAB)]);
+        assert_eq!(marks(&panes, cx), [true, false]);
+
+        click(panes.window, center(panes.row(1, cx).unwrap()), cx);
+        assert_eq!(
+            asked(&panes.news()),
+            [request("workspace.select", "workspace", 1)],
+            "a click on the selected row asks too"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn criterion_6_the_sidebar_follows_each_tree_and_sends_nothing(cx: &mut TestAppContext) {
+        let tree = selecting(&two_workspaces(), 1);
+        let mut panes = Panes::open("sidebar-follows", &two_workspaces(), W2_TAB, cx);
+        click(panes.window, center(panes.row(1, cx).unwrap()), cx);
+        panes.tree(&tree, cx);
+        panes.draw(cx);
+        panes.news();
+
+        let mut renamed = tree.clone();
+        renamed.window.workspaces[0].title = "web".into();
+        renamed.window.workspaces.remove(1);
+        renamed.window.workspaces.push(workspace(
+            3,
+            leaf(30),
+            vec![pane(30, &[(31, "zsh")], 31)],
+            30,
+        ));
+        panes.tree(&renamed, cx);
+        panes.draw(cx);
+        let text = panes.sidebar_text(cx);
+        assert!(
+            holds(&text, "web") && holds(&text, "Workspace 3"),
+            "{text:?}"
+        );
+        assert!(
+            !holds(&text, "api") && !holds(&text, "Workspace 2"),
+            "{text:?}"
+        );
+        assert_eq!(panes.news(), []);
+
+        panes.tree(&Tree::new(), cx);
+        panes.draw(cx);
+        assert_eq!(whole(panes.bounds("sidebar", cx)), (0, 0, 200, 600));
+        assert_eq!(panes.rows_drawn(cx), []);
+        assert_eq!((panes.row(1, cx), panes.row(3, cx)), (None, None));
+    }
+
+    #[gpui_kit::test]
+    fn criterion_7_two_hundred_workspaces_lay_out_the_rows_on_screen_and_cut_long_text(
+        cx: &mut TestAppContext,
+    ) {
+        let workspaces: Vec<Workspace> = (1..=200)
+            .map(|id| {
+                workspace(
+                    id,
+                    leaf(200 + id),
+                    vec![pane(200 + id, &[(400 + id, "zsh")], 400 + id)],
+                    200 + id,
+                )
+            })
+            .collect();
+        let mut tree = tree_of(workspaces);
+        let folders: Vec<String> = (1..60).map(|n| format!("folder-{n}")).collect();
+        let long = &mut tree.window.workspaces[1];
+        long.title = "t".repeat(300);
+        long.directory = Some(format!("{}/{}/last-folder", home(), folders.join("/")));
+        long.branch = Some("b".repeat(300));
+        tree.window.workspaces[2].title = "a\nb\u{202E}c\u{1b}[31md".into();
+        let mut panes = Panes::open("sidebar-200", &tree, 401, cx);
+
+        let drawn: Vec<u64> = (1..=200)
+            .filter(|id| panes.row(*id, cx).is_some())
+            .collect();
+        assert_eq!(drawn, (1..=10).collect::<Vec<u64>>());
+        assert_eq!(whole(panes.bounds("sidebar", cx)), (0, 0, 200, 600));
+        assert_eq!(whole(panes.row(2, cx).unwrap()), (0, 60, 200, 60));
+        let rows = panes.rows_drawn(cx);
+        let lines = |id: u64| rows.iter().find(|(row, _)| *row == id).unwrap().1.clone();
+        let [title, directory, branch] = &lines(2)[..] else {
+            panic!("W2 drew {:?}", lines(2));
+        };
+        assert!(
+            title.starts_with("ttt") && title.ends_with('…') && title.chars().count() < 300,
+            "{title:?}"
+        );
+        assert!(
+            directory.starts_with('…') && directory.ends_with("/last-folder"),
+            "{directory:?}"
+        );
+        assert!(
+            branch.starts_with("bbb") && branch.ends_with('…') && branch.chars().count() < 300,
+            "{branch:?}"
+        );
+        assert_eq!(lines(3), ["a\u{FFFD}b\u{FFFD}c\u{FFFD}[31md"]);
+        assert_eq!(whole(panes.row(3, cx).unwrap()), (0, 120, 200, 60));
+
+        panes.tree(&selecting(&tree, 200), cx);
+        panes.draw(cx);
+        assert_eq!(whole(panes.row(200, cx).unwrap()), (0, 540, 200, 60));
+        assert_eq!(panes.row(1, cx), None);
+    }
+
+    /// Rows are made from a tree that differs from the last, and kept, the
+    /// same strings, while the next ones are equal: across draws and a
+    /// tree that changes only a tab.
+    #[gpui_kit::test]
+    fn rows_are_kept_across_draws_and_a_tree_that_changes_no_row(cx: &mut TestAppContext) {
+        let tree = two_workspaces();
+        let mut panes = Panes::open("sidebar-kept", &tree, W2_TAB, cx);
+        let title = |panes: &Panes, cx: &TestAppContext| {
+            panes
+                .sidebar(cx)
+                .read_with(cx, |sidebar, _| sidebar.rows()[0].title.as_ptr())
+        };
+        let made = title(&panes, cx);
+        for _ in 0..5 {
+            panes.draw(cx);
+        }
+        panes.tree(&tree, cx);
+        let renamed_tab = changed(&tree, |w| w.panes[0].tabs[0].title = "vim".into());
+        panes.tree(&renamed_tab, cx);
+        panes.draw(cx);
+        assert_eq!(title(&panes, cx), made, "the rows were made again");
+        panes.news();
+
+        let renamed = changed(&tree, |w| w.title = "web".into());
+        panes.tree(&renamed, cx);
+        panes.draw(cx);
+        assert!(holds(&panes.sidebar_text(cx), "web"));
+        assert_eq!(panes.news(), []);
+    }
+
+    /// A press on a row dragged over a terminal and released there selects
+    /// nothing and reports nothing; with the palette open a click on a row
+    /// only closes the palette.
+    #[gpui_kit::test]
+    fn a_drag_from_a_row_and_a_click_under_the_palette_reach_no_terminal(cx: &mut TestAppContext) {
+        let mut panes = tracking_panes("sidebar-drag", b"\x1b[?1002h\x1b[?1006h", cx);
+        let b = panes.view(B_TAB, cx);
+        let (row, on_b) = (
+            center(panes.row(1, cx).unwrap()),
+            b.read_with(cx, |view, _| view.cell_centre(2, 1)),
+        );
+        let drag = |panes: &Panes, cx: &mut TestAppContext| {
+            let mut mouse = VisualTestContext::from_window(panes.window, cx);
+            mouse.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
+            mouse.simulate_mouse_move(on_b, MouseButton::Left, Modifiers::none());
+            mouse.simulate_mouse_up(on_b, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+        // The requests and the input frames since the last read.
+        let sent = |panes: &mut Panes| {
+            panes.marker += 1;
+            let received = received_by(&panes.daemon, &panes.client, panes.marker);
+            let news = received[panes.seen..].to_vec();
+            panes.seen = received.len();
+            let frames: Vec<u64> = news
+                .iter()
+                .filter_map(|received| match received {
+                    Received::Frame(frame) => Some(frame.tab),
+                    Received::Message(_) => None,
+                })
+                .collect();
+            (requests(&news), frames)
+        };
+        let select = || {
+            let mut args = Map::new();
+            args.insert("workspace".into(), 1.into());
+            vec![("workspace.select".to_owned(), args)]
+        };
+        drag(&panes, cx);
+        assert_eq!(sent(&mut panes), (select(), vec![]));
+        for tab in [VIM, B_TAB, C_TAB] {
+            panes.daemon.send_frame(&Frame {
+                tab,
+                bytes: b"\x1b[?1002lhello world".to_vec(),
+            });
+        }
+        panes.sync(cx);
+        panes.news();
+        drag(&panes, cx);
+        let selected = b.read_with(cx, |view, _| view.mirror().has_selection());
+        assert!(!selected, "B selected from a press on the sidebar");
+        assert_eq!(sent(&mut panes), (select(), vec![]));
+        assert_eq!(panes.focus(cx), "tab 12");
+
+        cx.simulate_keystrokes(panes.window, "cmd-shift-p");
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "palette");
+        click(panes.window, row, cx);
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "tab 12");
+        assert_eq!(
+            sent(&mut panes),
+            (vec![], vec![]),
+            "the click under the palette"
+        );
+    }
+
+    /// A drag in a terminal that ends over the sidebar holds to the
+    /// terminal's first column, selecting and reporting as any drag.
+    #[gpui_kit::test]
+    fn a_terminal_drag_ending_over_the_sidebar_holds_to_the_edge_cell(cx: &mut TestAppContext) {
+        let mut shell = Shell::open("sidebar-edge", "hello world", cx);
+        let from = shell.at(4, 0, cx);
+        let over_sidebar = point(px(SIDEBAR_WIDTH / 2.), from.y);
+        let drag = |shell: &Shell, cx: &mut TestAppContext| {
+            let mut mouse = shell.mouse(cx);
+            mouse.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            mouse.simulate_mouse_move(over_sidebar, MouseButton::Left, Modifiers::none());
+            mouse.simulate_mouse_up(over_sidebar, MouseButton::Left, Modifiers::none());
+        };
+        drag(&shell, cx);
+        assert_eq!(shell.selection(cx).as_deref(), Some("hello"));
+
+        shell.output(b"\x1b[?1002h\x1b[?1006h", cx);
+        drag(&shell, cx);
+        let news = shell.news();
+        assert_eq!(
+            inputs(&news),
+            [
+                b"\x1b[<0;5;1M".to_vec(),
+                b"\x1b[<32;1;1M".to_vec(),
+                b"\x1b[<0;1;1m".to_vec()
+            ]
+        );
+        assert_eq!(requests(&news), []);
     }
 }
