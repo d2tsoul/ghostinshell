@@ -518,7 +518,7 @@ impl Link {
         });
         if gave_up {
             eprintln!(
-                "ghostinshell: gisd took {} bytes in no less than {} s; closing the connection",
+                "ghostinshell: gisd took no frame of {} bytes within {} s; closing the connection",
                 frame.bytes.len(),
                 WRITE_TIMEOUT.as_secs()
             );
@@ -2577,5 +2577,28 @@ mod tests {
         assert!(selected(&b, cx), "B selects to its last row");
         assert!(!selected(&c, cx), "C selects nothing");
         assert_eq!(panes.frames(), []);
+    }
+
+    #[gpui_kit::test]
+    fn copy_and_paste_chosen_in_the_palette_act_on_the_terminal(cx: &mut TestAppContext) {
+        let mut shell = Shell::open("mouse-palette", "hello world", cx);
+        shell.drag((0, 0), (4, 0), Modifiers::none(), cx);
+        for (query, action) in [("copy", "terminal.copy"), ("paste", "terminal.paste")] {
+            cx.simulate_keystrokes(shell.window, "cmd-shift-p");
+            draw(shell.window, cx);
+            cx.simulate_input(shell.window, query);
+            let chosen = shell.root.read_with(cx, |root, cx| {
+                root.palette
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .selected()
+                    .map(|a| a.name)
+            });
+            assert_eq!(chosen, Some(action));
+            cx.simulate_keystrokes(shell.window, "enter");
+        }
+        assert_eq!(shell.clipboard(cx).as_deref(), Some("hello"));
+        assert_eq!(shell.frames(), [b"hello".to_vec()]);
     }
 }
