@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value};
 
-use crate::terminal_view::KEY_CONTEXT;
+use crate::{command_palette, terminal_view};
 
 /// The config the app runs on: the file read once at start, or on an error
 /// written to stderr, `Config::default()`.
@@ -28,8 +28,8 @@ impl Global for AppKeys {}
 /// host for dialogs and toasts, around the view `build` makes, sized `size`
 /// or as GPUI chooses. The first call in an `App` initializes gpui-kit and
 /// gives a focused terminal the keys `Root` binds: tab and shift-tab, which
-/// move focus, and the copy key, which copies `Root`'s text selection.
-/// Outside a terminal `Root` keeps them.
+/// move focus, and the copy key, which copies `Root`'s text selection. In
+/// the command palette no binding takes them. Elsewhere `Root` keeps them.
 pub fn open_app_window<V: Render>(
     size: Option<Size<Pixels>>,
     cx: &mut App,
@@ -37,12 +37,12 @@ pub fn open_app_window<V: Render>(
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<V>)>> {
     if !cx.has_global::<AppKeys>() {
         gpui_kit::init(cx);
-        let terminal = Some(KEY_CONTEXT);
-        cx.bind_keys([
-            KeyBinding::new("tab", NoAction, terminal),
-            KeyBinding::new("shift-tab", NoAction, terminal),
-            KeyBinding::new(copy_key(), NoAction, terminal),
-        ]);
+        for context in [terminal_view::KEY_CONTEXT, command_palette::KEY_CONTEXT] {
+            cx.bind_keys(
+                ["tab", "shift-tab", copy_key()]
+                    .map(|key| KeyBinding::new(key, NoAction, Some(context))),
+            );
+        }
         cx.set_global(AppKeys);
     }
     let options = WindowOptions {

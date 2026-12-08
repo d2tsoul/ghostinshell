@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value};
 
+use crate::command_palette::{CommandPalette, PaletteEvent};
 use crate::hotkeys::{Route, catalog_keymap, route, stroke_text};
 use crate::reader::{DaemonInbox, FromDaemon};
 use crate::terminal_view::{Feed, TerminalView};
@@ -37,6 +38,8 @@ pub struct RootView {
     /// Whether the last key down that was not a repeat was taken from the
     /// terminal; its repeats then are too.
     took_last: bool,
+    /// The command palette, while it is open.
+    palette: Option<Entity<CommandPalette>>,
 }
 
 struct Connection {
@@ -99,6 +102,7 @@ impl RootView {
             keymap: catalog_keymap(),
             stroke: String::new(),
             took_last: false,
+            palette: None,
         }
     }
 
@@ -112,6 +116,7 @@ impl RootView {
             keymap: catalog_keymap(),
             stroke: String::new(),
             took_last: false,
+            palette: None,
         }
     }
 
@@ -121,15 +126,18 @@ impl RootView {
 
     /// Runs `action` with `args`: the one way a view runs an action. An
     /// action of `gisd` goes as a `request`, its `result` awaited by no one;
-    /// with no connection it is dropped. `palette.open` comes with `GHO-22`,
-    /// `terminal.copy` and `terminal.paste` with `GHO-21`; until then they
-    /// run nothing.
+    /// with no connection it is dropped. While the palette is open only
+    /// `app.quit` runs. `terminal.copy` and `terminal.paste` come with
+    /// `GHO-21`; until then they run nothing.
     pub fn run_action(
         &mut self,
         action: &'static ActionSpec,
         args: Map<String, Value>,
         cx: &mut Context<Self>,
     ) {
+        if self.palette.is_some() && action.name != "app.quit" {
+            return;
+        }
         match (action.runs_in, action.name) {
             (RunsIn::Daemon, _) => {
                 if let Some(connection) = &mut self.connection {
@@ -137,6 +145,19 @@ impl RootView {
                 }
             }
             (RunsIn::App, "app.quit") => cx.quit(),
+            (RunsIn::App, "palette.open") => {
+                let palette = cx.new(|cx| CommandPalette::new(self.config.theme.clone(), cx));
+                cx.subscribe(&palette, |root, _, event: &PaletteEvent, cx| {
+                    root.palette = None;
+                    cx.notify();
+                    if let PaletteEvent::Run { action, args } = event {
+                        root.run_action(action, args.clone(), cx);
+                    }
+                })
+                .detach();
+                self.palette = Some(palette);
+                cx.notify();
+            }
             (RunsIn::App, _) => {}
         }
     }
@@ -289,19 +310,21 @@ impl Drop for RootView {
 impl Render for RootView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()
+            .relative()
             .size_full()
             .capture_key_down(cx.listener(Self::key_down))
             .capture_any_mouse_down(cx.listener(|root, _: &MouseDownEvent, _, _| {
                 root.keymap.cancel();
             }));
-        match (&self.message, &self.connection) {
+        let root = match (&self.message, &self.connection) {
             (None, Some(connection)) => root.child(connection.terminal.clone()),
             (message, _) => {
                 let text = StyledText::new(message.clone().unwrap_or_default());
                 self.drawn = text.layout().clone();
                 root.p_4().child(text)
             }
-        }
+        };
+        root.children(self.palette.clone())
     }
 }
 
@@ -324,18 +347,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use gis_config::Config;
+    use gis_core::actions::find;
     use gis_core::tree::TabId;
     use gis_proto::{Client, ClientMessage, DaemonMessage, Outcome};
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
-        AppContext, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, PlatformInput,
-        TestAppContext, WindowHandle, point, px,
+        AnyWindowHandle, AppContext, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+        MouseDownEvent, PlatformInput, TestAppContext, WindowHandle, point, px,
     };
     use serde_json::{Map, json};
 
     use super::{Requests, RootView, SENT_LIMIT};
+    use crate::command_palette::tests::mouse_down;
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree};
     use crate::reader::{ReaderWatch, read_daemon};
+    use crate::startup::open_app_window;
+    use crate::startup::tests::app_window;
     use crate::terminal_view::tests::{draw, run_until, window_size};
 
     /// A `RootView` with `config` on tab 3 of `daemon`, in a window sized for
@@ -622,6 +649,132 @@ mod tests {
             cx.run_until_parked();
         }
         assert!(cols[1] < cols[0], "attached with cols {cols:?}");
+    }
+
+    /// The palette in `root` and whether it has focus, or `None`; and
+    /// whether the terminal view has focus.
+    fn focus(
+        window: AnyWindowHandle,
+        root: &Entity<RootView>,
+        cx: &mut TestAppContext,
+    ) -> (Option<bool>, bool) {
+        cx.update_window(window, |_, window, cx| {
+            let focused = window.focused(cx);
+            let root = root.read(cx);
+            let palette = root
+                .palette
+                .as_ref()
+                .map(|palette| Some(palette.read(cx).focus_handle()) == focused.as_ref());
+            let terminal = root.terminal().unwrap().read(cx).focus_handle();
+            (palette, focused.is_some() && terminal == focused.as_ref())
+        })
+        .unwrap()
+    }
+
+    fn query(root: &Entity<RootView>, cx: &TestAppContext) -> String {
+        root.read_with(cx, |root, cx| {
+            root.palette.as_ref().unwrap().read(cx).input().to_owned()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn criterion_6_the_palette_takes_what_is_typed_and_gives_focus_back(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("root-palette-focus", empty_tree(), json!({}));
+        let (window, root, client) = app_window(&daemon, Config::default(), cx);
+        cx.simulate_keystrokes(window, "cmd-shift-p");
+        cx.simulate_input(window, "abc");
+        assert_eq!(focus(window, &root, cx), (Some(true), false));
+        assert_eq!(query(&root, cx), "abc");
+        let received = received_by(&daemon, &client, 1001);
+        assert_eq!(requests(&received), []);
+        assert_eq!(inputs(&received), Vec::<Vec<u8>>::new());
+
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(focus(window, &root, cx), (None, true));
+        cx.simulate_keystrokes(window, "a tab");
+        let received = received_by(&daemon, &client, 1002);
+        assert_eq!(requests(&received), []);
+        assert_eq!(inputs(&received), [b"a".to_vec(), b"\t".to_vec()]);
+    }
+
+    #[gpui_kit::test]
+    fn criterion_7_keys_run_nothing_while_the_palette_is_open_and_its_action_runs(
+        cx: &mut TestAppContext,
+    ) {
+        let daemon = FakeDaemon::start("root-palette-keys", empty_tree(), json!({}));
+        let (window, root, client) = app_window(&daemon, Config::default(), cx);
+        cx.simulate_keystrokes(window, "cmd-shift-p");
+        draw(window, cx);
+        let opened = root.read_with(cx, |root, _| root.palette.clone().unwrap());
+        cx.update_window(window, |_, window, cx| {
+            let stack = window.context_stack();
+            for key in ["tab", "shift-tab", "cmd-c"] {
+                let stroke = Keystroke::parse(key).unwrap();
+                let (bindings, _) = cx
+                    .key_bindings()
+                    .borrow()
+                    .bindings_for_input(&[stroke], &stack);
+                let actions: Vec<&str> = bindings.iter().map(|b| b.action().name()).collect();
+                assert_eq!(actions, Vec::<&str>::new(), "{key} is bound in {stack:?}");
+            }
+        })
+        .unwrap();
+        cx.simulate_keystrokes(
+            window,
+            "tab shift-tab cmd-c cmd-t cmd-k z cmd-shift-p cmd-v",
+        );
+        assert_eq!(focus(window, &root, cx), (Some(true), false));
+        assert_eq!(query(&root, cx), "");
+        let again = root.read_with(cx, |root, _| root.palette.clone().unwrap());
+        assert_eq!(again, opened, "cmd-shift-p opened a second palette");
+        let received = received_by(&daemon, &client, 1001);
+        assert_eq!(requests(&received), []);
+        assert_eq!(inputs(&received), Vec::<Vec<u8>>::new());
+        assert_eq!(cx.update(|cx| cx.read_from_clipboard()), None);
+
+        cx.simulate_input(window, "split right");
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(focus(window, &root, cx), (None, true));
+        let received = received_by(&daemon, &client, 1002);
+        assert_eq!(requests(&received), [ask("pane.split-right")]);
+        assert_eq!(inputs(&received), Vec::<Vec<u8>>::new());
+    }
+
+    /// A mouse-down on the backdrop closes the palette and reaches nothing
+    /// under it; one inside the palette closes nothing.
+    #[gpui_kit::test]
+    fn a_mouse_down_on_the_backdrop_closes_the_palette(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("root-palette-click", empty_tree(), json!({}));
+        let (window, root, client) = app_window(&daemon, Config::default(), cx);
+        cx.simulate_keystrokes(window, "cmd-shift-p");
+        draw(window, cx);
+        mouse_down(window, 320., 60., cx);
+        assert_eq!(focus(window, &root, cx), (Some(true), false));
+        mouse_down(window, 3., 3., cx);
+        assert_eq!(focus(window, &root, cx), (None, true));
+        let received = received_by(&daemon, &client, 1001);
+        assert_eq!(requests(&received), []);
+        assert_eq!(inputs(&received), Vec::<Vec<u8>>::new());
+    }
+
+    /// On the page that says why there is no connection nothing has focus;
+    /// a palette opened there draws and closes without a panic.
+    #[gpui_kit::test]
+    fn the_palette_over_the_error_page_does_not_panic(cx: &mut TestAppContext) {
+        let opening = cx.update(|cx| {
+            open_app_window(None, cx, |_, cx| {
+                cx.new(|_| RootView::failed(Config::default(), "no gisd".into()))
+            })
+        });
+        let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
+        root.update(cx, |root, cx| {
+            root.run_action(find("palette.open").unwrap(), Map::new(), cx)
+        });
+        draw(window, cx);
+        cx.simulate_keystrokes(window, "x escape");
+        mouse_down(window, 3., 3., cx);
+        draw(window, cx);
+        assert!(root.read_with(cx, |root, _| root.palette.is_none()));
     }
 
     #[gpui_kit::test]
