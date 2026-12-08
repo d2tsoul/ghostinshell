@@ -30,6 +30,7 @@ const MANY_TABS: usize = 1000;
 const READINGS: usize = 30;
 const READING_INTERVAL: Duration = Duration::from_secs(1);
 const FOOTPRINT: &str = "/usr/bin/footprint";
+const VMMAP: &str = "/usr/bin/vmmap";
 
 /// The size `gisd` makes a tab with, before any client attaches.
 const MADE: (u16, u16) = (80, 24);
@@ -43,6 +44,8 @@ const SETTLE: Duration = Duration::from_secs(30);
 const FILL: Duration = Duration::from_secs(120);
 const MORE_OUTPUT: Duration = Duration::from_secs(750);
 const FLOOR: Duration = Duration::from_secs(75);
+/// One `vmmap -summary` after each floor's readings: 2 to 3.5 s on GitHub's runner.
+const HEAP: Duration = Duration::from_secs(10);
 const FLOORS: u64 = 4;
 const WARM_UP: Duration = Duration::from_secs(30);
 const TABS: Duration = Duration::from_secs(360);
@@ -61,7 +64,7 @@ const WATCHDOG: Duration = Duration::from_secs(
         + SETTLE.as_secs()
         + FILL.as_secs()
         + MORE_OUTPUT.as_secs()
-        + FLOORS * FLOOR.as_secs()
+        + FLOORS * (FLOOR.as_secs() + HEAP.as_secs())
         + WARM_UP.as_secs()
         + TABS.as_secs()
         + 60,
@@ -298,32 +301,97 @@ impl Soak {
         );
     }
 
-    /// The least of `READINGS` readings 1 s apart of the app's footprint
-    /// less its `IOSurface` bytes, plus the least of `gisd`'s footprint.
+    /// The measure at one floor: the app's figure plus `gisd`'s least
+    /// `phys_footprint` of `READINGS` readings 1 s apart. The app's figure
+    /// is its least reading outside `IOSurface` and malloc, plus the bytes
+    /// its malloc zones hold allocated, read by one `vmmap` after the readings.
     fn floor(&self, what: &str, app: u32, gisd: u32) -> f64 {
-        let what = format!("{READINGS} readings {what}");
+        let readings = format!("{READINGS} readings {what}");
         let deadline = Instant::now() + FLOOR;
-        let (mut app_least, mut gisd_least) = (f64::INFINITY, f64::INFINITY);
-        let mut surfaces_mb = 0.0;
+        let mut app_least: Option<AppReading> = None;
+        let mut gisd_least = u64::MAX;
         for reading in 0..READINGS {
             if reading > 0 {
                 thread::sleep(READING_INTERVAL);
             }
-            self.going(&what);
-            assert!(Instant::now() < deadline, "{what} took over {FLOOR:?}");
-            let app_footprint = footprint(app);
-            let surfaces = iosurface_bytes(&app_footprint).unwrap_or_else(|| {
-                panic!("{FOOTPRINT} printed no IOSurface row for the app {app}:\n{app_footprint}")
-            });
-            app_least = app_least.min(mb(phys_footprint(&app_footprint, app)) - mb(surfaces));
-            gisd_least = gisd_least.min(mb(phys_footprint(&footprint(gisd), gisd)));
-            surfaces_mb = mb(surfaces);
+            self.going(&readings);
+            assert!(Instant::now() < deadline, "{readings} took over {FLOOR:?}");
+            let args = ["-f", "bytes", "-p", &app.to_string()];
+            let out = self.tool(FOOTPRINT, &args, FLOOR, deadline);
+            let reading = AppReading::parse(&out)
+                .unwrap_or_else(|err| panic!("{FOOTPRINT} {} {err}:\n{out}", args.join(" ")));
+            if app_least
+                .as_ref()
+                .is_none_or(|least| reading.outside_mb() < least.outside_mb())
+            {
+                app_least = Some(reading);
+            }
+            let args = ["-f", "bytes", "-p", &gisd.to_string()];
+            let out = self.tool(FOOTPRINT, &args, FLOOR, deadline);
+            let footprint = phys_footprint(&out)
+                .unwrap_or_else(|err| panic!("{FOOTPRINT} {} {err}:\n{out}", args.join(" ")));
+            gisd_least = gisd_least.min(footprint);
         }
+        let least = app_least.expect("at least one reading");
+        let args = ["-summary", &app.to_string()];
+        let out = self.tool(VMMAP, &args, HEAP, Instant::now() + HEAP);
+        let heap = Heap::parse(&out)
+            .unwrap_or_else(|err| panic!("{VMMAP} {} {err}:\n{out}", args.join(" ")));
+        let figure = least.outside_mb() + mb(heap.allocated);
         eprintln!(
-            "soak: {what}: app {app_least:.2} MB less IOSurface ({surfaces_mb:.2} MB last), \
-             gisd {gisd_least:.2} MB"
+            "soak: floor {what} (MB): app phys_footprint {:.2}, IOSurface {:.2}, \
+             malloc dirty {:.2}, least reading {:.2}, BYTES ALLOCATED {:.2}, \
+             FRAG SIZE {:.2}, app's figure {figure:.2}, gisd least {:.2}",
+            mb(least.phys_footprint),
+            mb(least.iosurface),
+            mb(least.malloc),
+            least.outside_mb(),
+            mb(heap.allocated),
+            mb(heap.frag),
+            mb(gisd_least),
         );
-        app_least + gisd_least
+        figure + mb(gisd_least)
+    }
+
+    /// What `tool` prints, run as the soak's child on the soak's own app or
+    /// `gisd`. A tool that cannot start, is not done by `deadline` (`limit`
+    /// after its step began), or exits non-zero fails the step with its
+    /// output; one past the deadline is killed and reaped first.
+    fn tool(&self, tool: &str, args: &[&str], limit: Duration, deadline: Instant) -> String {
+        let (stdout, stderr) = (self.dir.join("tool.out"), self.dir.join("tool.err"));
+        let child = Command::new(tool)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap_or_else(|err| panic!("cannot run {tool}: {err}"));
+        let mut child = Running(child);
+        let command = format!("{tool} {}", args.join(" "));
+        let printed = || {
+            let read = |path: &Path| {
+                String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned()
+            };
+            (read(&stdout), read(&stderr))
+        };
+        let status = loop {
+            let status = child
+                .0
+                .try_wait()
+                .unwrap_or_else(|err| panic!("cannot wait for {command}: {err}"));
+            if let Some(status) = status {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                drop(child);
+                let (out, err) = printed();
+                panic!("{command} took over {limit:?} and was killed:\n{out}{err}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let (out, err) = printed();
+        assert!(status.success(), "{command} failed ({status}):\n{out}{err}");
+        out
     }
 
     /// Opens `count` terminal tabs one after another, each closed once its
@@ -451,40 +519,110 @@ fn shell_of(tree: &Tree, tab: u64) -> Option<u32> {
         })
 }
 
-/// What `footprint -f bytes -p <pid>` prints.
-fn footprint(pid: u32) -> String {
-    let out = Command::new(FOOTPRINT)
-        .args(["-f", "bytes", "-p", &pid.to_string()])
-        .output()
-        .unwrap_or_else(|err| panic!("cannot run {FOOTPRINT}: {err}"));
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    assert!(
-        out.status.success(),
-        "{FOOTPRINT} -f bytes -p {pid} failed ({}):\n{stdout}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    stdout
+/// A tool the soak started, killed and reaped if the step ends before it does.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One `footprint -f bytes` reading of the app, in bytes.
+#[derive(Debug, PartialEq)]
+struct AppReading {
+    phys_footprint: u64,
+    /// The Dirty column of the `IOSurface` row: the window's drawables.
+    iosurface: u64,
+    /// The Dirty columns of every row whose category names malloc, in any case.
+    malloc: u64,
+}
+
+impl AppReading {
+    fn parse(footprint: &str) -> Result<AppReading, String> {
+        let (mut iosurface, mut malloc) = (None, None);
+        for (dirty, category) in footprint.lines().filter_map(category_row) {
+            if category == "IOSurface" {
+                iosurface = Some(dirty);
+            }
+            if category.to_lowercase().contains("malloc") {
+                *malloc.get_or_insert(0) += dirty;
+            }
+        }
+        Ok(AppReading {
+            phys_footprint: phys_footprint(footprint)?,
+            iosurface: iosurface.ok_or("printed no IOSurface row")?,
+            malloc: malloc.ok_or("printed no malloc row")?,
+        })
+    }
+
+    fn outside_mb(&self) -> f64 {
+        mb(self.phys_footprint) - mb(self.iosurface) - mb(self.malloc)
+    }
+}
+
+/// The Dirty column and the category of a row of `footprint -f bytes`:
+/// `<dirty> B <clean> B <reclaimable> B <regions> <category>`.
+fn category_row(line: &str) -> Option<(u64, String)> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words.as_slice() {
+        [dirty, "B", _, "B", _, "B", _, category @ ..] if !category.is_empty() => {
+            Some((dirty.parse().ok()?, category.join(" ")))
+        }
+        _ => None,
+    }
 }
 
 /// The `phys_footprint: <n> B` that `footprint` prints under "Auxiliary data".
-fn phys_footprint(footprint: &str, pid: u32) -> u64 {
+fn phys_footprint(footprint: &str) -> Result<u64, String> {
     footprint
         .lines()
         .find_map(|line| line.trim().strip_prefix("phys_footprint:"))
         .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
-        .unwrap_or_else(|| panic!("{FOOTPRINT} printed no phys_footprint for {pid}:\n{footprint}"))
+        .ok_or_else(|| "printed no phys_footprint".to_owned())
 }
 
-/// The dirty bytes of the row `<n> B <n> B <n> B <regions> IOSurface`.
-fn iosurface_bytes(footprint: &str) -> Option<u64> {
-    footprint.lines().find_map(|line| {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            [dirty, "B", _, "B", _, "B", _, "IOSurface"] => dirty.parse().ok(),
-            _ => None,
-        }
-    })
+/// The `TOTAL` row of the MALLOC ZONE table of `vmmap -summary`, in bytes.
+#[derive(Debug, PartialEq)]
+struct Heap {
+    allocated: u64,
+    frag: u64,
+}
+
+impl Heap {
+    /// The region list before the table has rows that end in "see MALLOC
+    /// ZONE table below" and a `TOTAL` row of its own; the table starts at
+    /// the line that begins with `MALLOC ZONE`.
+    fn parse(vmmap: &str) -> Result<Heap, String> {
+        let total: Vec<&str> = vmmap
+            .lines()
+            .map(str::trim_start)
+            .skip_while(|line| !line.starts_with("MALLOC ZONE"))
+            .find(|line| line.starts_with("TOTAL"))
+            .ok_or("printed no TOTAL row after a line beginning with MALLOC ZONE")?
+            .split_whitespace()
+            .collect();
+        let size = |word: usize, name: &str| {
+            total.get(word).and_then(|size| bytes(size)).ok_or_else(|| {
+                format!("printed no {name} as word {word} of the MALLOC ZONE TOTAL row")
+            })
+        };
+        Ok(Heap {
+            allocated: size(6, "BYTES ALLOCATED")?,
+            frag: size(7, "FRAG SIZE")?,
+        })
+    }
+}
+
+/// A size as `vmmap` writes it: bytes, or a `K`, `M` or `G` suffix in units of 1,024.
+fn bytes(size: &str) -> Option<u64> {
+    let (number, unit) = [("K", 1u64 << 10), ("M", 1 << 20), ("G", 1 << 30)]
+        .into_iter()
+        .find_map(|(suffix, unit)| Some((size.strip_suffix(suffix)?, unit)))
+        .unwrap_or((size, 1));
+    let number: f64 = number.parse().ok()?;
+    Some((number * unit as f64).round() as u64)
 }
 
 fn mb(bytes: u64) -> f64 {
@@ -620,4 +758,301 @@ fn soak() {
         after, before,
         "gis tree and pgrep -P {gisd} after the 1,000 tabs differ from before the warm-up"
     );
+}
+
+/// `footprint -f bytes` on the app, as GitHub's runner printed it (macOS 26.7.2).
+const RUNNER_FOOTPRINT: &str = r#"
+======================================================================
+ghostinshell [21970]: 64-bit    Footprint: 44435712 B (16384 bytes per page)
+======================================================================
+
+      Dirty         Clean   Reclaimable    Regions    Category
+        ---           ---           ---        ---    ---
+ 21905408 B           0 B      278528 B         13    MALLOC_SMALL
+  8044544 B           0 B           0 B          7    IOSurface
+  6356992 B           0 B      524288 B         12    IOAccelerator (graphics)
+  1810438 B           0 B           0 B        868    __DATA_DIRTY
+  1064960 B           0 B           0 B       1018    __DATA_CONST
+  1039299 B           0 B           0 B        962    __DATA
+   608512 B           0 B           0 B          1    page table
+   606208 B           0 B           0 B         12    MALLOC metadata
+   442368 B           0 B           0 B         35    untagged (VM_ALLOCATE)
+   334121 B           0 B           0 B        627    __AUTH
+   311296 B    15253504 B           0 B         37    mapped file
+   289606 B           0 B           0 B       2506    unused dyld shared cache area
+   262144 B           0 B           0 B          1    MALLOC_TINY
+   245760 B           0 B           0 B         10    stack
+   180224 B           0 B           0 B         12    CoreAnimation
+   147456 B           0 B           0 B          2    CoreUI image data
+   131072 B           0 B           0 B          3    IOAccelerator
+   131072 B           0 B           0 B          1    Accelerate image backing stores
+   131072 B           0 B           0 B          5    IOKit
+   114632 B           0 B           0 B          2    __TPRO_CONST
+    81920 B           0 B           0 B          1    CG image
+    49152 B           0 B           0 B          4    app-specific tag 1
+    32768 B           0 B           0 B          1    Activity Tracing
+    32768 B           0 B           0 B          2    CoreGraphics
+    16384 B           0 B           0 B          1    MALLOC_NANO
+    16384 B           0 B           0 B          1    tag 22
+    16384 B           0 B           0 B          1    Foundation
+    16384 B           0 B           0 B          1    os_alloc_once
+    16384 B           0 B           0 B          1    ColorSync
+        0 B     7979008 B           0 B       1041    __TEXT
+        0 B       81920 B           0 B          5    __LINKEDIT
+        0 B           0 B           0 B          1    __FONT_DATA
+        0 B           0 B           0 B          1    __CTF
+        0 B           0 B           0 B       1010    __AUTH_CONST
+        ---           ---           ---        ---    ---
+ 44435712 B    23314432 B      802816 B       8207    TOTAL
+
+Auxiliary data:
+    phys_footprint: 44468480 B
+    phys_footprint_peak: 44976448 B
+"#;
+
+/// `footprint -f bytes` on a `sleep`, as this Mac printed it (macOS 27.0).
+const MAC_FOOTPRINT: &str = r#"
+======================================================================
+sleep [79347]: 64-bit    Footprint: 1294576 B (16384 bytes per page)
+======================================================================
+
+      Dirty         Clean   Reclaimable    Regions    Category
+        ---           ---           ---        ---    ---
+   622592 B           0 B           0 B          9    Malloc Metadata
+   180464 B           0 B           0 B          1    page table
+   117168 B           0 B           0 B         34    __DATA_DIRTY
+    65436 B           0 B           0 B         68    __DATA
+    60284 B           0 B           0 B        174    unused dyld shared cache area
+    49152 B           0 B           0 B          3    Malloc Small
+    32768 B           0 B           0 B          1    Malloc Tiny
+    32768 B           0 B           0 B          5    Untagged
+    32768 B           0 B           0 B          2    Stack
+    31616 B           0 B           0 B          1    __OBJC_RW
+    20408 B           0 B           0 B          4    __TPRO_CONST
+    16384 B           0 B           0 B          1    Deferred Reclaim
+    16384 B           0 B           0 B          1    Malloc Nano
+    16384 B           0 B           0 B          1    OS Alloc Once
+        0 B       16384 B           0 B         82    __TEXT
+        0 B       16384 B           0 B         39    __DATA_CONST
+        0 B       16384 B           0 B          2    __LINKEDIT
+        0 B           0 B           0 B         40    __AUTH_CONST
+        0 B           0 B           0 B          1    __OBJC_RO
+        0 B           0 B           0 B         12    __AUTH
+        0 B           0 B           0 B          1    Dyld Private Memory
+        0 B           0 B           0 B          1    mapped file
+        ---           ---           ---        ---    ---
+  1294576 B       49152 B           0 B        485    TOTAL
+
+Auxiliary data:
+    phys_footprint: 1294576 B
+    phys_footprint_peak: 1327344 B
+"#;
+
+/// `vmmap -summary` on the app, as GitHub's runner printed it, from `Physical footprint`.
+const RUNNER_VMMAP: &str = r#"
+Physical footprint:         42.4M
+Physical footprint (peak):  42.9M
+Idle exit:                  untracked
+----
+
+ReadOnly portion of Libraries: Total=1.8G resident=345.9M(19%) swapped_out_or_unallocated=1.4G(81%)
+Writable regions: Total=200.5M written=21.3M(11%) resident=37.1M(18%) swapped_out=0K(0%) unallocated=163.5M(82%)
+
+                                VIRTUAL RESIDENT    DIRTY  SWAPPED VOLATILE   NONVOL    EMPTY   REGION 
+REGION TYPE                        SIZE     SIZE     SIZE     SIZE     SIZE     SIZE     SIZE    COUNT (non-coalesced) 
+===========                     ======= ========    =====  ======= ========   ======    =====  ======= 
+Accelerate framework               128K     128K     128K       0K       0K     128K       0K        1 
+Activity Tracing                   256K      32K      32K       0K       0K      32K       0K        1 
+CG image                            80K      80K      80K       0K       0K       0K       0K        1 
+ColorSync                           16K      16K      16K       0K       0K       0K       0K        1 
+CoreAnimation                      192K     176K     176K       0K       0K      16K       0K       12 
+CoreGraphics                        32K      32K      32K       0K       0K       0K       0K        2 
+CoreUI image data                  144K     144K     144K       0K       0K       0K       0K        2 
+Foundation                          16K      16K      16K       0K       0K       0K       0K        1 
+IOAccelerator                      128K     128K     128K       0K       0K       0K       0K        2 
+IOAccelerator (graphics)          6720K    6208K    6208K       0K       0K    6208K       0K       12 
+IOKit                              128K     128K     128K       0K       0K       0K       0K        5 
+IOSurface                         7904K    7856K    7856K       0K       0K    7856K       0K        7 
+Kernel Alloc Once                   32K      16K      16K       0K       0K       0K       0K        1 
+MALLOC                            1024K      48K      48K       0K       0K       0K       0K        1 
+MALLOC guard page                 4064K       0K       0K       0K       0K       0K       0K        4 
+MALLOC metadata                    960K     592K     592K       0K       0K       0K       0K        8 
+MALLOC_NANO metadata                32K      16K      16K       0K       0K       0K       0K        1         see MALLOC ZONE table below
+MALLOC_SMALL                      31.9M    16.1M    16.1M       0K       0K       0K       0K       63         see MALLOC ZONE table below
+MALLOC_SMALL (empty)              12.1M    5136K    4928K       0K       0K       0K       0K        9         see MALLOC ZONE table below
+MALLOC_TINY                       4096K     256K     256K       0K       0K       0K       0K        1         see MALLOC ZONE table below
+Memory Tag 22                     64.0M      16K      16K       0K       0K       0K       0K        1 
+Memory Tag 240                     400K      48K      48K       0K       0K       0K       0K        1 
+Memory Tag 240 (reserved)         1200K       0K       0K       0K       0K       0K       0K        1         reserved VM address space (unallocated)
+STACK GUARD                         64K       0K       0K       0K       0K       0K       0K        4 
+Stack                             69.1M     240K     240K       0K       0K       0K       0K        5 
+Stack Guard                         16K       0K       0K       0K       0K       0K       0K        1 
+VM_ALLOCATE                         96K      32K      32K       0K       0K       0K       0K        6 
+VM_ALLOCATE (reserved)             384K       0K       0K       0K       0K       0K       0K        3         reserved VM address space (unallocated)
+__AUTH                            5948K    1985K     326K       0K       0K       0K       0K      627 
+__AUTH_CONST                      88.6M    26.5M       0K       0K       0K       0K       0K     1010 
+__CTF                               824      824       0K       0K       0K       0K       0K        1 
+__DATA                            34.2M    8831K    1015K       0K       0K       0K       0K      960 
+__DATA_CONST                      35.3M    18.3M    1040K       0K       0K       0K       0K     1018 
+__DATA_DIRTY                      8305K    3105K    1768K       0K       0K       0K       0K      868 
+__FONT_DATA                        2352     2352       0K       0K       0K       0K       0K        1 
+__LINKEDIT                       578.5M    17.4M       0K       0K       0K       0K       0K        4 
+__OBJC_RO                         79.2M    56.7M       0K       0K       0K       0K       0K        1 
+__OBJC_RW                         2600K    2072K      40K       0K       0K       0K       0K        1 
+__TEXT                             1.2G   328.5M       0K       0K       0K       0K       0K     1041 
+__TPRO_CONST                       128K     112K     112K       0K       0K       0K       0K        2 
+mapped file                      243.9M    14.8M     304K       0K       0K       0K       0K       34 
+page table in kernel               594K     594K     594K       0K       0K       0K       0K        1 
+shared memory                      992K     352K     352K       0K       0K       0K       0K       21 
+unused but dirty shlib __DATA      291K     291K     291K       0K       0K       0K       0K      251 
+===========                     ======= ========    =====  ======= ========   ======    =====  ======= 
+TOTAL                              2.5G   516.1M    42.4M       0K       0K    13.9M       0K     5998 
+TOTAL, minus reserved VM space     2.5G   516.1M    42.4M       0K       0K    13.9M       0K     5998 
+
+                                          VIRTUAL   RESIDENT      DIRTY    SWAPPED ALLOCATION      BYTES DIRTY+SWAP          REGION
+MALLOC ZONE                                  SIZE       SIZE       SIZE       SIZE      COUNT  ALLOCATED  FRAG SIZE  % FRAG   COUNT
+===========                               =======  =========  =========  =========  =========  =========  =========  ======  ======
+DefaultMallocZone_0x10285c000               47.8M      20.9M      20.7M         0K      40488      13.0M      7878K     38%      45
+AttributeGraph_0x89edcd500                  1024K        48K        48K         0K       1061        36K        12K     25%       1
+QuartzCore_0x102910000                       752K       640K       640K         0K       1754       111K       529K     83%      25
+DefaultPurgeableMallocZone_0x10b754000        80K         0K         0K         0K          1        80K         0K      0%       1
+AttributeGraph graph data_0x10b734000         48K        48K        48K         0K         16       4000        44K     92%       3
+LSBindingEvaluator_0x10293c000                48K        48K        48K         0K          0         0K        48K    100%       2
+===========                               =======  =========  =========  =========  =========  =========  =========  ======  ======
+TOTAL                                       49.7M      21.7M      21.5M         0K      43320      13.3M      8431K     39%      77
+"#;
+
+/// `vmmap -summary` on a `sleep`, as this Mac printed it, from `Physical footprint`.
+const MAC_VMMAP: &str = r#"
+Analysis Tool:   /usr/bin/vmmap
+
+Physical footprint:         1264K
+Physical footprint (peak):  1296K
+Idle exit:                  untracked
+----
+
+ReadOnly portion of Libraries: Total=1.6G resident=25.8M(2%) swapped_out_or_unallocated=1.5G(98%)
+Writable regions: Total=89.8M written=928K(1%) resident=928K(1%) swapped_out=0K(0%) unallocated=88.9M(99%)
+
+                                VIRTUAL RESIDENT    DIRTY  SWAPPED VOLATILE   NONVOL    EMPTY   REGION 
+REGION TYPE                        SIZE     SIZE     SIZE     SIZE     SIZE     SIZE     SIZE    COUNT (non-coalesced) 
+===========                     ======= ========    =====  ======= ========   ======    =====  ======= 
+Deferred Reclaim                  64.0M      16K      16K       0K       0K       0K       0K        1 
+Dyld Private Memory                172K      12K      12K       0K       0K       0K       0K        5 
+Guard                            385.0G       0K       0K       0K       0K       0K       0K        1 
+Malloc Guard Page                 3856K       0K       0K       0K       0K       0K       0K        4         see MALLOC ZONE table below
+Malloc Metadata                    272K     256K     256K       0K       0K       0K       0K        3         see MALLOC ZONE table below
+Malloc Metadata metadata          1296K     352K     352K       0K       0K       0K       0K        2         see MALLOC ZONE table below
+Malloc Nano metadata                32K      16K      16K       0K       0K       0K       0K        1         see MALLOC ZONE table below
+Malloc Small                      4128K      48K      48K       0K       0K       0K       0K        3         see MALLOC ZONE table below
+Malloc Small (empty)              8160K       0K       0K       0K       0K       0K       0K        2         see MALLOC ZONE table below
+Malloc Tiny                       4096K      32K      32K       0K       0K       0K       0K        1         see MALLOC ZONE table below
+OS Alloc Once                       32K      16K      16K       0K       0K       0K       0K        1 
+Stack                             8176K      32K      32K       0K       0K       0K       0K        1 
+Stack Guard                       56.0M       0K       0K       0K       0K       0K       0K        1 
+Untagged                           528K       0K       0K       0K       0K       0K       0K        2 
+__AUTH                              35K      35K       0K       0K       0K       0K       0K       12 
+__AUTH_CONST                       221K     187K       0K       0K       0K       0K       0K       40 
+__DATA                             207K     141K      64K       0K       0K       0K       0K       68 
+__DATA_CONST                       109K     109K       0K       0K       0K       0K       0K       39 
+__DATA_DIRTY                       136K     136K     114K       0K       0K       0K       0K       34 
+__LINKEDIT                         1.6G    20.0M       0K       0K       0K       0K       0K        2 
+__OBJC_RO                        118.0M    39.5M       0K       0K       0K       0K       0K        1 
+__OBJC_RW                         2735K    1775K      31K       0K       0K       0K       0K        1 
+__TEXT                            6392K    5848K       0K       0K       0K       0K       0K       82 
+__TPRO_CONST                       132K      20K      20K       0K       0K       0K       0K        4 
+page table in kernel               176K     176K     176K       0K       0K       0K       0K        1 
+shared memory                       32K      32K      32K       0K       0K       0K       0K        1 
+unused but dirty shlib __DATA       63K      63K      63K       0K       0K       0K       0K       14 
+===========                     ======= ========    =====  ======= ========   ======    =====  ======= 
+TOTAL                            386.8G    68.7M    1280K       0K       0K       0K       0K      327 
+
+                                 VIRTUAL   RESIDENT      DIRTY    SWAPPED ALLOCATION      BYTES DIRTY+SWAP          REGION
+MALLOC ZONE                         SIZE       SIZE       SIZE       SIZE      COUNT  ALLOCATED  FRAG SIZE  % FRAG   COUNT
+===========                      =======  =========  =========  =========  =========  =========  =========  ======  ======
+DefaultMallocZone_0x104c0c000      17.3M       416K       416K         0K         47         7K       409K     99%       7
+objc-class_rw_t_0x1092b0000          32K        32K        32K         0K        136       3264        29K     91%       2
+===========                      =======  =========  =========  =========  =========  =========  =========  ======  ======
+TOTAL                              17.3M       448K       448K         0K        183        10K       438K     98%       9
+"#;
+
+#[test]
+fn a_reading_leaves_out_iosurface_and_every_malloc_row_in_any_case() {
+    assert_eq!(
+        AppReading::parse(RUNNER_FOOTPRINT),
+        Ok(AppReading {
+            phys_footprint: 44_468_480,
+            iosurface: 8_044_544,
+            malloc: 21_905_408 + 606_208 + 262_144 + 16_384,
+        })
+    );
+    assert_eq!(phys_footprint(MAC_FOOTPRINT), Ok(1_294_576));
+    let malloc: u64 = MAC_FOOTPRINT
+        .lines()
+        .filter_map(category_row)
+        .filter(|(_, category)| category.to_lowercase().contains("malloc"))
+        .map(|(dirty, _)| dirty)
+        .sum();
+    assert_eq!(malloc, 622_592 + 49_152 + 32_768 + 16_384);
+}
+
+#[test]
+fn a_reading_without_its_rows_is_an_error_not_a_zero() {
+    assert_eq!(
+        AppReading::parse(MAC_FOOTPRINT),
+        Err("printed no IOSurface row".to_owned())
+    );
+    let no_malloc: String = RUNNER_FOOTPRINT
+        .lines()
+        .filter(|line| !line.to_lowercase().contains("malloc"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(
+        AppReading::parse(&no_malloc),
+        Err("printed no malloc row".to_owned())
+    );
+    let no_footprint = RUNNER_FOOTPRINT.replace("phys_footprint:", "footprint:");
+    assert_eq!(
+        AppReading::parse(&no_footprint),
+        Err("printed no phys_footprint".to_owned())
+    );
+}
+
+#[test]
+fn the_heap_is_the_total_row_of_the_malloc_zone_table() {
+    assert_eq!(
+        Heap::parse(RUNNER_VMMAP),
+        Ok(Heap {
+            allocated: (13.3 * 1_048_576.0_f64).round() as u64,
+            frag: 8431 * 1024,
+        })
+    );
+    assert_eq!(
+        Heap::parse(MAC_VMMAP),
+        Ok(Heap {
+            allocated: 10 * 1024,
+            frag: 438 * 1024,
+        })
+    );
+}
+
+#[test]
+fn a_vmmap_without_the_malloc_zone_table_is_an_error_not_the_region_total() {
+    for vmmap in [RUNNER_VMMAP, MAC_VMMAP] {
+        let (regions, _) = vmmap.split_once("\nMALLOC ZONE").unwrap();
+        assert!(regions.contains("see MALLOC ZONE table below") && regions.contains("\nTOTAL"));
+        assert_eq!(
+            Heap::parse(regions),
+            Err("printed no TOTAL row after a line beginning with MALLOC ZONE".to_owned())
+        );
+    }
+}
+
+#[test]
+fn sizes_read_as_vmmap_writes_them() {
+    assert_eq!(bytes("676K"), Some(692_224));
+    assert_eq!(bytes("13.3M"), Some(13_946_061));
+    assert_eq!(bytes("1.5G"), Some(1_610_612_736));
+    assert_eq!(bytes("3264"), Some(3264));
+    assert_eq!(bytes("ALLOCATED"), None);
 }
