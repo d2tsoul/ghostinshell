@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 
 use gis_config::Config;
 use gis_core::actions::{self, ActionSpec, ArgKind, RunsIn};
 use gis_core::tree::{PaneId, TabId, Tree, TreeError, WorkspaceId};
+use gis_proto::{DaemonMessage, write_message};
 use gis_term::{Session, SessionEvent};
 use serde_json::{Map, Value, json};
 
@@ -17,19 +18,23 @@ const COLS: u16 = 80;
 const ROWS: u16 = 24;
 
 /// The live tree and one `Session` per terminal tab, shared by every connection.
-/// Sessions are handed out shared, so no call into one holds the lock.
+/// Sessions are handed out shared, so no call into one holds the lock, and
+/// nothing writes to a client while it is held.
 pub struct Daemon {
     config: Config,
     /// Where a tab starts when no focused terminal names a directory.
     home: PathBuf,
     /// Variables every shell gets on top of gisd's own and its tab's ids.
     env: Vec<(OsString, OsString)>,
-    state: Mutex<State>,
+    /// Also held by each tab's drain thread, weakly.
+    state: Arc<Mutex<State>>,
 }
 
 struct State {
     tree: Tree,
     sessions: HashMap<TabId, Arc<Session>>,
+    /// One per subscriber; a closed one leaves at the next change.
+    subscribers: Vec<Arc<Mailbox>>,
 }
 
 impl Daemon {
@@ -38,10 +43,11 @@ impl Daemon {
             config,
             home: std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from),
             env: vec![("GIS_SOCKET".into(), socket.into())],
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 tree: Tree::new(),
                 sessions: HashMap::new(),
-            }),
+                subscribers: Vec::new(),
+            })),
         }
     }
 
@@ -65,6 +71,52 @@ impl Daemon {
         }
     }
 
+    /// Sends `writer` the tree now and after every change, each a `tree`
+    /// line written whole, from a thread of its own that writes outside
+    /// every lock. A subscriber that falls behind gets only the newest tree
+    /// it has not been sent. The thread ends when a write fails or the
+    /// handle is dropped; one stuck in a write ends when that write fails.
+    pub fn subscribe(&self, mut writer: impl Write + Send + 'static) -> io::Result<Subscription> {
+        let mailbox = Arc::new(Mailbox::default());
+        {
+            let mut state = self.state();
+            mailbox.put(&state.tree_line());
+            state.subscribers.retain(|each| !each.is_closed());
+            state.subscribers.push(Arc::clone(&mailbox));
+        }
+        let subscription = Subscription(Arc::clone(&mailbox));
+        thread::Builder::new()
+            .name("gisd-subscriber".into())
+            .spawn(move || {
+                while let Some(line) = mailbox.take() {
+                    if writer
+                        .write_all(&line)
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                mailbox.close();
+            })?;
+        Ok(subscription)
+    }
+
+    /// Puts the current tree in the subscription's mailbox, as a repeated
+    /// `subscribe` asks: no new thread, and no tree older than one sent.
+    pub fn resend(&self, subscription: &Subscription) {
+        let state = self.state();
+        subscription.0.put(&state.tree_line());
+    }
+
+    /// Gives every subscriber's thread the tree of `state`. It never waits
+    /// and writes to no client. A change calls it under the lock it changed
+    /// the tree under, so each change sends its own tree, in order.
+    fn tree_changed(state: &mut State) {
+        let line = state.tree_line();
+        state.subscribers.retain(|mailbox| mailbox.put(&line));
+    }
+
     /// The session of a terminal tab.
     pub fn session(&self, tab: TabId) -> Option<Arc<Session>> {
         self.state().sessions.get(&tab).cloned()
@@ -74,6 +126,7 @@ impl Daemon {
         let mut state = self.state();
         let (workspace, pane, tab) = state.tree.workspace_new();
         self.start_shell(&mut state, (workspace, pane, tab), &self.home)?;
+        Daemon::tree_changed(&mut state);
         Ok(json!({"workspace": workspace.0, "pane": pane.0, "tab": tab.0}))
     }
 
@@ -88,6 +141,7 @@ impl Daemon {
             focused(&state.tree).ok_or_else(|| tree_error(TreeError::NoWorkspace))?;
         let tab = state.tree.tab_new_terminal().map_err(tree_error)?;
         self.start_shell(&mut state, (workspace, pane, tab), &cwd)?;
+        Daemon::tree_changed(&mut state);
         Ok(json!({"tab": tab.0}))
     }
 
@@ -95,16 +149,13 @@ impl Daemon {
     /// end after the lock is released, whoever else still holds them: a
     /// closing shell has a grace period, and only this request waits for it.
     fn tab_close(&self, tab: Option<TabId>) -> Result<Value, String> {
-        let closed: Vec<Arc<Session>> = {
+        let closed = {
             let mut state = self.state();
-            let tabs = state.tree.tab_close(tab).map_err(tree_error)?;
-            tabs.iter()
-                .filter_map(|tab| state.sessions.remove(tab))
-                .collect()
+            let closed = state.close(tab).map_err(tree_error)?;
+            Daemon::tree_changed(&mut state);
+            closed
         };
-        for session in closed {
-            session.end();
-        }
+        end(closed);
         Ok(json!({}))
     }
 
@@ -132,7 +183,9 @@ impl Daemon {
             ROWS,
             config.scrollback_limit,
         )
-        .and_then(|(session, events)| drain(tab, events).map(|()| session));
+        .and_then(|(session, events)| {
+            drain(tab, events, Arc::downgrade(&self.state)).map(|()| session)
+        });
         match started {
             Ok(session) => {
                 state
@@ -150,8 +203,107 @@ impl Daemon {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
+}
+
+impl State {
+    /// Takes the tab, and its pane and workspace when last, out of the tree,
+    /// and gives their sessions, to end once the lock is released.
+    fn close(&mut self, tab: Option<TabId>) -> Result<Vec<Arc<Session>>, TreeError> {
+        let tabs = self.tree.tab_close(tab)?;
+        Ok(tabs
+            .iter()
+            .filter_map(|tab| self.sessions.remove(tab))
+            .collect())
+    }
+
+    fn tree_line(&self) -> Arc<[u8]> {
+        let mut line = Vec::new();
+        let tree = DaemonMessage::Tree {
+            tree: self.tree.clone(),
+        };
+        write_message(&mut line, &tree).expect("a tree has only string keys");
+        line.into()
+    }
+}
+
+/// Ends each session, whoever else still holds it: a closing shell has a
+/// grace period, and only the caller waits for it.
+fn end(sessions: Vec<Arc<Session>>) {
+    for session in sessions {
+        session.end();
+    }
+}
+
+/// Ends its subscriber's thread when dropped.
+pub struct Subscription(Arc<Mailbox>);
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// The newest tree a subscriber's thread has not written yet.
+#[derive(Default)]
+struct Mailbox {
+    slot: Mutex<Slot>,
+    filled: Condvar,
+}
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Waiting,
+    Ready(Arc<[u8]>),
+    Closed,
+}
+
+impl Mailbox {
+    /// Replaces any tree not yet taken; false once closed.
+    fn put(&self, line: &Arc<[u8]>) -> bool {
+        let mut slot = lock(&self.slot);
+        if matches!(*slot, Slot::Closed) {
+            return false;
+        }
+        *slot = Slot::Ready(Arc::clone(line));
+        self.filled.notify_one();
+        true
+    }
+
+    /// Waits for the next tree; `None` once closed.
+    fn take(&self) -> Option<Arc<[u8]>> {
+        let mut slot = lock(&self.slot);
+        loop {
+            match std::mem::take(&mut *slot) {
+                Slot::Waiting => {
+                    slot = self
+                        .filled
+                        .wait(slot)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Slot::Ready(line) => return Some(line),
+                Slot::Closed => {
+                    *slot = Slot::Closed;
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn close(&self) {
+        *lock(&self.slot) = Slot::Closed;
+        self.filled.notify_one();
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(*lock(&self.slot), Slot::Closed)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The selected workspace, its focused pane and that pane's active tab.
@@ -166,11 +318,31 @@ fn tree_error(err: TreeError) -> String {
 }
 
 /// Reads every event of a session as it comes, so no output queues in gisd.
-/// The thread ends when the session's reader hangs up.
-fn drain(tab: TabId, events: Receiver<SessionEvent>) -> io::Result<()> {
+/// When the session's reader hangs up, after `Exited` or with the program
+/// unreaped, the thread closes the tab as `tab.close` does, unless it is
+/// closed already, and ends.
+fn drain(tab: TabId, events: Receiver<SessionEvent>, state: Weak<Mutex<State>>) -> io::Result<()> {
     thread::Builder::new()
         .name(format!("gisd-tab-{}", tab.0))
-        .spawn(move || for _ in events {})
+        .spawn(move || {
+            for _ in events {}
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let closed = {
+                let mut state = lock(&state);
+                if !state.sessions.contains_key(&tab) {
+                    return;
+                }
+                let closed = state
+                    .close(Some(tab))
+                    .expect("a tab with a session is in the tree");
+                Daemon::tree_changed(&mut state);
+                closed
+            };
+            drop(state);
+            end(closed);
+        })
         .map(drop)
 }
 

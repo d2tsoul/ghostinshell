@@ -1,5 +1,6 @@
 use std::io::{self, BufRead, Write};
 
+use gis_core::tree::Tree;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -71,6 +72,8 @@ pub enum DaemonMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<i32>,
     },
+    /// The whole tree: at once after `subscribe`, then after each change.
+    Tree { tree: Tree },
 }
 
 /// A `result` carries exactly one of `ok` or `error`.
@@ -150,6 +153,21 @@ mod tests {
             serde_json::from_value::<DaemonMessage>(line).unwrap(),
             error
         );
+    }
+
+    #[test]
+    fn a_tree_is_written_and_read_back() {
+        let mut tree = Tree::new();
+        tree.workspace_new();
+        let message = DaemonMessage::Tree { tree: tree.clone() };
+        let mut wire = Vec::new();
+        write_message(&mut wire, &message).unwrap();
+
+        let line: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(line["type"], "tree");
+        assert_eq!(line["tree"], serde_json::to_value(&tree).unwrap());
+        let read = read_incoming::<DaemonMessage>(&mut wire.as_slice()).unwrap();
+        assert_eq!(read, Some(Incoming::Message(message)));
     }
 
     #[test]

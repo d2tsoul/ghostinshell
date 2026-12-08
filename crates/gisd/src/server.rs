@@ -6,7 +6,7 @@ use std::thread;
 
 use gis_proto::{ClientMessage, DaemonMessage, Incoming, Outcome, PROTOCOL_VERSION, read_incoming};
 
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, Subscription};
 
 #[path = "attach.rs"]
 mod attach;
@@ -32,11 +32,13 @@ pub fn run(listener: UnixListener, daemon: Arc<Daemon>) {
 
 /// Serves the client until it leaves or sends what does not parse, then
 /// shuts the socket, which ends a write still waiting on the client, and
-/// detaches every tab.
+/// detaches every tab and ends the subscription.
 fn serve(stream: &UnixStream, daemon: &Daemon) -> io::Result<()> {
     let mut connection = Connection::new(stream.try_clone()?);
-    let served = read_until_closed(stream, &mut connection, daemon);
+    let mut subscription = None;
+    let served = read_until_closed(stream, &mut connection, &mut subscription, daemon);
     let _ = stream.shutdown(Shutdown::Both);
+    drop(subscription);
     drop(connection);
     served
 }
@@ -44,6 +46,7 @@ fn serve(stream: &UnixStream, daemon: &Daemon) -> io::Result<()> {
 fn read_until_closed(
     stream: &UnixStream,
     connection: &mut Connection,
+    subscription: &mut Option<Subscription>,
     daemon: &Daemon,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
@@ -81,7 +84,10 @@ fn read_until_closed(
                 from,
                 count,
             } => connection.rows(daemon, id, tab, from, count)?,
-            ClientMessage::Subscribe => {}
+            ClientMessage::Subscribe => match subscription {
+                Some(subscription) => daemon.resend(subscription),
+                None => *subscription = Some(daemon.subscribe(connection.whole_writer())?),
+            },
         }
     }
     Ok(())
