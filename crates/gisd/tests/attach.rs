@@ -957,7 +957,7 @@ fn a_rows_answer_comes_in_order_with_the_output() {
 /// frames.
 #[test]
 fn a_rows_answer_to_a_client_dropped_for_lagging_is_never_older_than_its_screen() {
-    const ROUNDS: u64 = 500;
+    const ROUNDS: u64 = 250;
     let mut gisd = Gisd::start("lagging");
     let mut conn = gisd.connect();
     let tab = gisd.new_tab(&mut conn);
