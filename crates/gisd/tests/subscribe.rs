@@ -556,6 +556,10 @@ fn trees_never_break_a_screen_or_a_frame() {
     let mut seen_mark = false;
     let mut screens = 0;
     let mut tail = Vec::new();
+    let mut mirror = gis_term::Terminal::new(80, 24, 0).unwrap();
+    let shows_mark = |mirror: &gis_term::Terminal| {
+        String::from_utf8_lossy(&mirror.screen_bytes().unwrap()).contains("mark-42-er")
+    };
     let mut latest = None;
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut read_one = |latest: &mut Option<Tree>| {
@@ -564,20 +568,34 @@ fn trees_never_break_a_screen_or_a_frame() {
             Incoming::Message(DaemonMessage::Screen { tab: of }) => {
                 screens += 1;
                 match reader.next(left, "the screen's frame") {
-                    Incoming::Frame(frame) if frame.tab == of => {}
+                    Incoming::Frame(frame) if frame.tab == of => {
+                        mirror = gis_term::Terminal::new(80, 24, 0).unwrap();
+                        mirror.write(&frame.bytes);
+                        seen_mark |= shows_mark(&mirror);
+                    }
                     other => panic!("screen {of} is followed by {other:?}, not its frame"),
                 }
             }
             Incoming::Message(DaemonMessage::Tree { tree }) => *latest = Some(tree),
             Incoming::Frame(frame) if frame.tab == tab => {
+                mirror.write(&frame.bytes);
+                // `yes` prints only digits and line ends, so only a frame
+                // with another byte can finish the mark on the mirror.
+                if frame
+                    .bytes
+                    .iter()
+                    .any(|byte| !b"0123456789\r\n".contains(byte))
+                {
+                    seen_mark |= shows_mark(&mirror);
+                }
                 tail.drain(..tail.len().saturating_sub(16));
                 tail.extend(frame.bytes);
-                let text = String::from_utf8_lossy(&tail);
-                seen_go |= text.contains("go-2");
-                seen_mark |= text.contains("mark-42-er");
+                seen_go |= String::from_utf8_lossy(&tail).contains("go-2");
             }
             _ => {}
         }
+        // A `screen` in place of missed output may have scrolled `go-2` away.
+        seen_go |= seen_mark;
         (seen_go, seen_mark)
     };
     while !read_one(&mut latest).0 {}
