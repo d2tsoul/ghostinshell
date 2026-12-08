@@ -614,18 +614,21 @@ fn pids_of(tree: &Tree, tab: u64) -> Option<u32> {
         })
 }
 
-/// Every `exited` the client gets until none has come for `quiet`.
-fn exits_until_quiet(conn: &Conn, quiet: Duration) -> Vec<(u64, Option<i32>)> {
+/// Every `exited` the client gets until none has come for `quiet`, and the
+/// bytes of the frames it got before then.
+fn exits_until_quiet(conn: &Conn, quiet: Duration) -> (Vec<(u64, Option<i32>)>, usize) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut exits = Vec::new();
+    let mut frame_bytes = 0;
     loop {
         match conn.incoming.recv_timeout(quiet) {
             Ok(Ok(Incoming::Message(DaemonMessage::Exited { tab, status }))) => {
                 exits.push((tab, status));
             }
+            Ok(Ok(Incoming::Frame(frame))) => frame_bytes += frame.bytes.len(),
             Ok(Ok(_)) => {}
             Ok(Err(err)) => panic!("what gisd sent does not parse: {err}"),
-            Err(RecvTimeoutError::Timeout) if !exits.is_empty() => return exits,
+            Err(RecvTimeoutError::Timeout) if !exits.is_empty() => return (exits, frame_bytes),
             Err(err) => panic!("no exited: {err}"),
         }
         assert!(Instant::now() < deadline, "messages kept coming for 60 s");
@@ -646,9 +649,12 @@ fn a_shell_that_exits_closes_its_tab() {
     subscriber.subscribe();
     subscriber.next_tree(WAIT, "the tree at once");
 
-    control.type_in(second, "yes | head -c 5000000; exit 3\r");
+    control.type_in(
+        second,
+        "yes 0123456789012345678901234567890123456789012345678 | head -c 1000000; exit 3\r",
+    );
     let typed = Instant::now();
-    let deadline = typed + Duration::from_secs(60);
+    let deadline = typed + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if let Incoming::Message(DaemonMessage::Exited { tab, status }) =
@@ -666,11 +672,12 @@ fn a_shell_that_exits_closes_its_tab() {
 
     thread::sleep(Duration::from_secs(3).saturating_sub(typed.elapsed()));
     lagging.resume();
-    assert_eq!(
-        exits_until_quiet(&lagging, Duration::from_secs(2)),
-        [(second, Some(3))],
-        "the lagging client's exits"
+    let (exits, frame_bytes) = exits_until_quiet(&lagging, Duration::from_secs(2));
+    assert!(
+        frame_bytes < 1_000_000,
+        "the lagging client got {frame_bytes} frame bytes, as many as a client that keeps up"
     );
+    assert_eq!(exits, [(second, Some(3))], "the lagging client's exits");
 }
 
 #[test]
