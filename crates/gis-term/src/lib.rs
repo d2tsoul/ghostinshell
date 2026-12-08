@@ -7,6 +7,9 @@ pub use pty::Pty;
 pub use session::{Session, SessionEvent};
 pub use terminal::Terminal;
 
+pub use libghostty_vt::{Error, RenderState};
+pub use libghostty_vt::{alloc, color, render, screen, style};
+
 #[cfg(test)]
 mod tests {
     use libghostty_vt::Terminal;

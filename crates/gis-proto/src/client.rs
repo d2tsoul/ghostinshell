@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::{self, BufReader};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -132,6 +133,31 @@ impl Client {
 
     pub fn hello(&self) -> &DaemonHello {
         &self.hello
+    }
+
+    /// A second `Client` on the same connection, to write with while this
+    /// one reads. Bytes this one has already read stay with it, so only this
+    /// one reads.
+    pub fn try_clone(&self) -> io::Result<Client> {
+        let stream = self.stream.try_clone()?;
+        Ok(Client {
+            reader: BufReader::new(stream.try_clone()?),
+            stream,
+            hello: self.hello.clone(),
+            next_id: self.next_id,
+            reply_timeout: self.reply_timeout,
+        })
+    }
+
+    /// Ends the connection for this `Client` and every clone of it: a read
+    /// blocked in another thread returns end of file, and the daemon reads
+    /// end of file.
+    pub fn shutdown(&self) -> io::Result<()> {
+        match self.stream.shutdown(Shutdown::Both) {
+            // macOS answers a socket the daemon has already closed this way.
+            Err(err) if err.kind() == io::ErrorKind::NotConnected => Ok(()),
+            done => done,
+        }
     }
 
     /// Writes one message and reads nothing.
@@ -365,5 +391,43 @@ mod tests {
         let err = client.get_tree().unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");
         daemon.join().unwrap();
+    }
+
+    #[test]
+    fn a_clone_writes_while_the_original_reads_until_shutdown() {
+        let (mut client, daemon) = with_daemon("clone", |stream, reader| {
+            assert_eq!(
+                read_incoming::<ClientMessage>(reader).unwrap(),
+                Some(Incoming::Message(ClientMessage::Subscribe))
+            );
+            write_message(
+                &mut &*stream,
+                &DaemonMessage::Exited {
+                    tab: 5,
+                    status: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(read_incoming::<ClientMessage>(reader).unwrap(), None);
+        });
+        let writer = client.try_clone().unwrap();
+        writer.send(&ClientMessage::Subscribe).unwrap();
+        let reading = thread::spawn(move || {
+            let first = client.read().unwrap();
+            let second = client.read().unwrap();
+            (first, second)
+        });
+        thread::sleep(Duration::from_millis(50));
+        writer.shutdown().unwrap();
+        let (first, second) = reading.join().unwrap();
+        daemon.join().unwrap();
+        assert_eq!(
+            first,
+            Some(Incoming::Message(DaemonMessage::Exited {
+                tab: 5,
+                status: None
+            }))
+        );
+        assert_eq!(second, None);
     }
 }
