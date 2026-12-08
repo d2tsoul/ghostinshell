@@ -1,33 +1,42 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
+use std::mem;
 use std::rc::Rc;
 use std::task::Poll;
 
 use gis_config::{Config, Keymap};
-use gis_core::actions::{ActionSpec, RunsIn};
-use gis_core::tree::TabId;
-use gis_proto::{Client, ClientMessage, DaemonMessage, Outcome};
+use gis_core::actions::{ActionSpec, RunsIn, find};
+use gis_core::tree::{Pane, PaneId, TabId, TabKind, Tree, Workspace};
+use gis_proto::{Client, ClientMessage, DaemonMessage, Frame, Outcome};
 use gpui_kit::{
-    Context, Entity, IntoElement, KeyDownEvent, MouseDownEvent, Render, SharedString, StyledText,
-    Task, TextLayout, Window, div, prelude::*,
+    Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseDownEvent, Render, SharedString,
+    StyledText, Subscription, Task, TextLayout, Window, div, prelude::*,
 };
 use serde_json::{Map, Value};
 
+use crate::action::RunAction;
 use crate::command_palette::{CommandPalette, PaletteEvent};
 use crate::hotkeys::{Route, catalog_keymap, route, stroke_text};
+use crate::pane_view::PaneView;
 use crate::reader::{DaemonInbox, FromDaemon};
-use crate::terminal_view::{Feed, TerminalView};
+use crate::terminal_view::{Feed, TerminalView, WRITE_TIMEOUT};
+use crate::workspace_view::{WorkspaceView, panes_on_screen};
 
-/// Requests sent and not yet answered that `RootView` keeps the action of,
-/// to name it in an error. *First value.*
+/// Requests and `rows` sent and not yet answered that the connection keeps
+/// the purpose of, to name it in an error. *First value.*
 const SENT_LIMIT: usize = 64;
 
-/// The window's root: the tab it was started on, or why there is none.
+/// The window's root: the selected workspace of the tree `gisd` sends, the
+/// tab it was made with until the first tree, or why there is none.
 pub struct RootView {
     config: Config,
     connection: Option<Connection>,
     /// Why there is no terminal, or why the connection ended.
     message: Option<SharedString>,
+    /// Drawn while the tree holds no workspace: the key that makes one.
+    no_workspace: SharedString,
     drawn: TextLayout,
     /// The catalog's keys and the chord the last key began, if any. A chord
     /// ends at the next key down that is not a modifier, whatever it is,
@@ -40,26 +49,61 @@ pub struct RootView {
     took_last: bool,
     /// The command palette, while it is open.
     palette: Option<Entity<CommandPalette>>,
+    /// Holds focus when no terminal on screen does, so keys still reach the
+    /// hotkeys. Made on the first draw.
+    focus: Option<FocusHandle>,
+    /// Focus moves at the next draw the palette is closed for: to the view
+    /// of the tree's focused tab, or with none on screen to `RootView`.
+    refocus: bool,
+    #[cfg(test)]
+    reported: Vec<String>,
 }
 
 struct Connection {
-    client: Rc<Client>,
-    tab: TabId,
-    terminal: Entity<TerminalView>,
-    requests: Requests,
+    link: Rc<Link>,
+    /// The latest tree; none until the first.
+    tree: Option<Tree>,
+    /// One view per terminal tab on screen, by tab id; before the first
+    /// tree, the tab `RootView` was made with, alone in a pane with an
+    /// empty tab bar.
+    views: Vec<(TabId, Entity<TerminalView>)>,
+    /// The tab focus belongs to: the focused pane's active tab, while it
+    /// has a view.
+    focused: Option<TabId>,
+    workspace: Entity<WorkspaceView>,
+    _actions: Subscription,
     _reading: Task<()>,
 }
 
-/// The ids of requests sent, and the action of each not yet answered.
+/// The app's connection to `gisd` as its views share it: the client they
+/// write to, and the one counter every `request` and every `rows` takes its
+/// id from. The last holder to drop it ends the connection, which ends the
+/// reader blocked reading a clone of it.
+pub struct Link {
+    client: Client,
+    sent: RefCell<Sent>,
+}
+
+/// What an unanswered id asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Asked {
+    Action(&'static str),
+    Rows(TabId),
+}
+
+/// The last id taken, and the purpose of each id not yet answered, oldest
+/// first. Past `SENT_LIMIT` the oldest is forgotten: an error answering it
+/// later is written with its id alone.
 #[derive(Default)]
-struct Requests {
+struct Sent {
     last_id: u64,
-    unanswered: Vec<(u64, &'static str)>,
+    unanswered: VecDeque<(u64, Asked)>,
 }
 
 impl RootView {
     /// Shows `tab` with `config` over `client`, the connection the app
-    /// writes to, fed by `inbox`, the reader of a clone of it.
+    /// writes to, fed by `inbox`, the reader of a clone of it, and
+    /// subscribes to the tree; each tree then decides what is shown.
     pub fn new(
         config: Config,
         client: Client,
@@ -67,14 +111,26 @@ impl RootView {
         inbox: DaemonInbox,
         cx: &mut Context<Self>,
     ) -> RootView {
-        let client = Rc::new(client);
-        let terminal = match TerminalView::new(tab, Rc::clone(&client), config.clone()) {
+        let link = Rc::new(Link::new(client));
+        let terminal = match TerminalView::new(tab, Rc::clone(&link), config.clone(), cx) {
             Ok(terminal) => cx.new(|_| terminal),
-            Err(err) => {
-                let _ = client.shutdown();
-                return RootView::failed(config, format!("cannot make a terminal: {err}"));
-            }
+            Err(err) => return RootView::failed(config, format!("cannot make a terminal: {err}")),
         };
+        link.send(&ClientMessage::Subscribe);
+        let alone = Pane {
+            id: PaneId(0),
+            tabs: Vec::new(),
+            active_tab: tab,
+        };
+        let alone = PaneView::new(&alone, true, Some(terminal.clone()));
+        let workspace = cx.new(|cx| {
+            let mut workspace = WorkspaceView::new(config.theme.clone());
+            workspace.show_pane(alone, cx);
+            workspace
+        });
+        let actions = cx.subscribe(&workspace, |root, _, event: &RunAction, cx| {
+            root.run_action(event.action, event.args.clone(), cx)
+        });
         let reading = cx.spawn(async move |this, cx| {
             while let Some(batch) = inbox.next_batch().await {
                 let shown = this.update(cx, |root, cx| {
@@ -88,35 +144,47 @@ impl RootView {
                 yield_now().await;
             }
         });
-        RootView {
-            config,
-            connection: Some(Connection {
-                client,
-                tab,
-                terminal,
-                requests: Requests::default(),
-                _reading: reading,
-            }),
-            message: None,
-            drawn: TextLayout::default(),
-            keymap: catalog_keymap(),
-            stroke: String::new(),
-            took_last: false,
-            palette: None,
-        }
+        let connection = Connection {
+            link,
+            tree: None,
+            views: vec![(tab, terminal)],
+            focused: Some(tab),
+            workspace,
+            _actions: actions,
+            _reading: reading,
+        };
+        RootView::with(config, Some(connection), None)
     }
 
     /// Shows `error`: why the app has no connection to `gisd`.
     pub fn failed(config: Config, error: String) -> RootView {
+        RootView::with(config, None, Some(error.into()))
+    }
+
+    fn with(
+        config: Config,
+        connection: Option<Connection>,
+        message: Option<SharedString>,
+    ) -> RootView {
+        let key = find("workspace.new").and_then(|action| action.key);
         RootView {
             config,
-            connection: None,
-            message: Some(error.into()),
+            connection,
+            message,
+            no_workspace: format!(
+                "No workspace: {} opens one.",
+                key.unwrap_or("workspace.new")
+            )
+            .into(),
             drawn: TextLayout::default(),
             keymap: catalog_keymap(),
             stroke: String::new(),
             took_last: false,
             palette: None,
+            focus: None,
+            refocus: false,
+            #[cfg(test)]
+            reported: Vec::new(),
         }
     }
 
@@ -126,9 +194,9 @@ impl RootView {
 
     /// Runs `action` with `args`: the one way a view runs an action. An
     /// action of `gisd` goes as a `request`, its `result` awaited by no one;
-    /// with no connection it is dropped. While the palette is open only
-    /// `app.quit` runs. `terminal.copy` and `terminal.paste` come with
-    /// `GHO-21`; until then they run nothing.
+    /// with no connection, or once it ended, it is dropped. While the
+    /// palette is open only `app.quit` runs. `terminal.copy` and
+    /// `terminal.paste` come with `GHO-21`; until then they run nothing.
     pub fn run_action(
         &mut self,
         action: &'static ActionSpec,
@@ -140,8 +208,8 @@ impl RootView {
         }
         match (action.runs_in, action.name) {
             (RunsIn::Daemon, _) => {
-                if let Some(connection) = &mut self.connection {
-                    connection.request(action.name, args);
+                if let (Some(connection), None) = (&self.connection, &self.message) {
+                    connection.link.request(action.name, args);
                 }
             }
             (RunsIn::App, "app.quit") => cx.quit(),
@@ -189,19 +257,24 @@ impl RootView {
         }
     }
 
-    /// Takes one thing the reader handed over.
+    /// Takes one thing the reader handed over. A `screen`, `output`, `rows`
+    /// or `lagged` goes to the view of its tab, and is dropped for a tab not
+    /// on screen.
     pub fn receive(&mut self, item: FromDaemon, cx: &mut Context<Self>) {
         let Some(connection) = &mut self.connection else {
             return;
         };
-        let shown = connection.tab.0;
         match item {
-            FromDaemon::Screen { tab, bytes } if tab == shown => connection
-                .terminal
-                .update(cx, |view, cx| view.feed(Feed::Screen(&bytes), cx)),
-            FromDaemon::Output(frame) if frame.tab == shown => connection
-                .terminal
-                .update(cx, |view, cx| view.feed(Feed::Output(&frame.bytes), cx)),
+            FromDaemon::Screen { tab, bytes } => {
+                if let Some(view) = connection.view(tab) {
+                    view.update(cx, |view, cx| view.feed(Feed::Screen(&bytes), cx));
+                }
+            }
+            FromDaemon::Output(frame) => {
+                if let Some(view) = connection.view(frame.tab) {
+                    view.update(cx, |view, cx| view.feed(Feed::Output(&frame.bytes), cx));
+                }
+            }
             FromDaemon::Rows {
                 id,
                 tab,
@@ -209,120 +282,303 @@ impl RootView {
                 count,
                 history,
                 bytes,
-            } if tab == shown => connection.terminal.update(cx, |view, cx| {
-                view.feed(
-                    Feed::Rows {
-                        id,
-                        from,
-                        count,
-                        history,
-                        bytes: &bytes,
-                    },
-                    cx,
-                )
-            }),
-            FromDaemon::Lagged { tab } if tab == shown => {
-                connection
-                    .terminal
-                    .update(cx, |view, _| view.attach_again());
+            } => {
+                connection.link.sent.borrow_mut().forget(id);
+                if let Some(view) = connection.view(tab) {
+                    view.update(cx, |view, cx| {
+                        let rows = Feed::Rows {
+                            id,
+                            from,
+                            count,
+                            history,
+                            bytes: &bytes,
+                        };
+                        view.feed(rows, cx)
+                    });
+                }
             }
+            FromDaemon::Lagged { tab } => {
+                if let Some(view) = connection.view(tab) {
+                    view.update(cx, |view, _| view.attach_again());
+                }
+            }
+            FromDaemon::Message(DaemonMessage::Tree { tree }) => self.set_tree(tree, cx),
             FromDaemon::Message(DaemonMessage::Result { id, outcome }) => {
-                if let Some(error) = connection.requests.answered(id, &outcome) {
-                    eprintln!("{error}");
+                let answer = connection.link.sent.borrow_mut().answered(id, &outcome);
+                if let Some((asked, error)) = answer {
+                    if let Some(Asked::Rows(tab)) = asked
+                        && let Some(view) = connection.view(tab.0)
+                    {
+                        view.update(cx, |view, cx| view.rows_refused(id, cx));
+                    }
+                    self.report(error);
                 }
             }
             FromDaemon::Ended(why) => {
+                connection.show(None, Vec::new(), cx);
                 self.message = Some(why.into());
+                self.refocus = true;
                 cx.notify();
             }
-            _ => {}
+            FromDaemon::Message(_) => {}
         }
+    }
+
+    /// Shows `tree`'s selected workspace: keeps the view of each terminal
+    /// tab on screen by its tab id, makes the missing ones and drops the
+    /// rest, each sending `detach`. A tree equal to the last one changes
+    /// nothing. Focus moves at the next draw when the focused tab changes.
+    pub fn set_tree(&mut self, tree: Tree, cx: &mut Context<Self>) {
+        let (Some(connection), None) = (&mut self.connection, &self.message) else {
+            return;
+        };
+        if connection.tree.as_ref() == Some(&tree) {
+            return;
+        }
+        let mut kept = mem::take(&mut connection.views);
+        let mut panes = Vec::new();
+        let mut focused = None;
+        let workspace = selected(&tree);
+        for pane in workspace.map(panes_on_screen).unwrap_or_default() {
+            let tab = pane.tabs.iter().find(|tab| tab.id == pane.active_tab);
+            let view = match tab.map(|tab| &tab.kind) {
+                Some(TabKind::Terminal { .. }) => {
+                    let id = pane.active_tab;
+                    let view = match kept.iter().position(|(tab, _)| *tab == id) {
+                        Some(at) => Some(kept.swap_remove(at).1),
+                        None => connection.make_view(id, &self.config, cx),
+                    };
+                    if let Some(view) = &view {
+                        connection.views.push((id, view.clone()));
+                    }
+                    view
+                }
+                None => None,
+            };
+            let is_focused = workspace.is_some_and(|w| w.focused_pane == pane.id);
+            if is_focused && view.is_some() {
+                focused = Some(pane.active_tab);
+            }
+            panes.push(PaneView::new(pane, is_focused, view));
+        }
+        connection.show(workspace, panes, cx);
+        drop(kept);
+        if connection.focused != focused {
+            connection.focused = focused;
+            self.refocus = true;
+        }
+        connection.tree = Some(tree);
+        cx.notify();
+    }
+
+    /// Writes an error line of the connection.
+    fn report(&mut self, line: String) {
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.reported.push(line);
     }
 
     #[cfg(test)]
     pub(crate) fn terminal(&self) -> Option<&Entity<TerminalView>> {
-        self.connection
-            .as_ref()
-            .map(|connection| &connection.terminal)
+        let connection = self.connection.as_ref()?;
+        connection.view(connection.focused?.0)
     }
+}
+
+/// The workspace a tree shows: the selected one, or with none the first.
+fn selected(tree: &Tree) -> Option<&Workspace> {
+    let window = &tree.window;
+    window
+        .selected_workspace
+        .and_then(|id| tree.workspace(id))
+        .or(window.workspaces.first())
 }
 
 impl Connection {
-    /// Sends a `request` for `action`. A write that failed may have sent
-    /// part of it, so the connection ends, as after a key that failed.
-    fn request(&mut self, action: &'static str, args: Map<String, Value>) {
-        let id = self.requests.last_id + 1;
-        self.requests.last_id = id;
-        let message = ClientMessage::Request {
-            id,
-            action: action.to_owned(),
-            args,
-        };
-        match self.client.send(&message) {
-            Ok(()) => self.requests.sent(id, action),
+    fn view(&self, tab: u64) -> Option<&Entity<TerminalView>> {
+        self.views
+            .iter()
+            .find(|(id, _)| id.0 == tab)
+            .map(|(_, view)| view)
+    }
+
+    fn make_view(
+        &self,
+        tab: TabId,
+        config: &Config,
+        cx: &mut Context<RootView>,
+    ) -> Option<Entity<TerminalView>> {
+        match TerminalView::new(tab, Rc::clone(&self.link), config.clone(), cx) {
+            Ok(view) => Some(cx.new(|_| view)),
             Err(err) => {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    eprintln!(
-                        "ghostinshell: gisd took no {action} request; closing the connection"
-                    );
-                }
-                let _ = self.client.shutdown();
+                eprintln!(
+                    "ghostinshell: cannot make a terminal for tab {}: {err}",
+                    tab.0
+                );
+                None
             }
         }
     }
+
+    /// Gives the workspace view `workspace` with `panes`; with none it
+    /// shows nothing and every view not in `panes` is let go.
+    fn show(
+        &mut self,
+        workspace: Option<&Workspace>,
+        panes: Vec<PaneView>,
+        cx: &mut Context<RootView>,
+    ) {
+        if workspace.is_none() {
+            self.views.clear();
+            self.focused = None;
+        }
+        self.workspace
+            .update(cx, |view, cx| view.show(workspace, panes, cx));
+    }
 }
 
-impl Requests {
-    fn sent(&mut self, id: u64, action: &'static str) {
-        if self.unanswered.len() == SENT_LIMIT {
-            self.unanswered.remove(0);
+impl Link {
+    /// Writes to `client` with `WRITE_TIMEOUT`.
+    pub fn new(client: Client) -> Link {
+        // macOS refuses a timeout on a connection `gisd` has already closed,
+        // and a write to one fails at once.
+        let _ = client.set_write_timeout(Some(WRITE_TIMEOUT));
+        Link {
+            client,
+            sent: RefCell::default(),
         }
-        self.unanswered.push((id, action));
     }
 
-    /// Forgets request `id`, and returns the line to write when `outcome`
-    /// is an error.
-    fn answered(&mut self, id: u64, outcome: &Outcome) -> Option<String> {
-        let action = self
-            .unanswered
-            .iter()
-            .position(|(sent, _)| *sent == id)
-            .map(|at| self.unanswered.remove(at).1);
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The next id on the connection, kept with what it asks.
+    pub(crate) fn next_id(&self, asked: Asked) -> u64 {
+        self.sent.borrow_mut().take(asked)
+    }
+
+    pub(crate) fn send(&self, message: &ClientMessage) {
+        self.written(self.client.send(message));
+    }
+
+    pub(crate) fn send_frame(&self, frame: &Frame) {
+        self.written(self.client.send_frame(frame));
+    }
+
+    /// A write that failed may have sent part of a message or a frame, so
+    /// the connection ends: the reader sees it end and the window says so,
+    /// and every later write fails at once, dropped.
+    fn written(&self, result: io::Result<()>) {
+        let Err(err) = result else {
+            return;
+        };
+        if err.kind() == io::ErrorKind::WouldBlock {
+            eprintln!(
+                "ghostinshell: gisd took nothing for {} s; closing the connection",
+                WRITE_TIMEOUT.as_secs()
+            );
+        }
+        let _ = self.client.shutdown();
+    }
+
+    /// Sends a `request` for `action`.
+    fn request(&self, action: &'static str, args: Map<String, Value>) {
+        let id = self.next_id(Asked::Action(action));
+        self.send(&ClientMessage::Request {
+            id,
+            action: action.to_owned(),
+            args,
+        });
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.client.shutdown();
+    }
+}
+
+impl Sent {
+    fn take(&mut self, asked: Asked) -> u64 {
+        self.last_id += 1;
+        if self.unanswered.len() == SENT_LIMIT {
+            self.unanswered.pop_front();
+        }
+        self.unanswered.push_back((self.last_id, asked));
+        self.last_id
+    }
+
+    /// Forgets `id`, and returns what it was for.
+    fn forget(&mut self, id: u64) -> Option<Asked> {
+        let at = self.unanswered.iter().position(|(sent, _)| *sent == id)?;
+        self.unanswered.remove(at).map(|(_, asked)| asked)
+    }
+
+    /// Forgets `id`; when `outcome` is an error, returns what `id` was for,
+    /// if still kept, and the line to write.
+    fn answered(&mut self, id: u64, outcome: &Outcome) -> Option<(Option<Asked>, String)> {
+        let asked = self.forget(id);
         let Outcome::Error(error) = outcome else {
             return None;
         };
-        Some(match action {
-            Some(action) => format!("ghostinshell: gisd cannot run {action}: {error}"),
+        let line = match asked {
+            Some(Asked::Action(action)) => {
+                format!("ghostinshell: gisd cannot run {action}: {error}")
+            }
+            Some(Asked::Rows(tab)) => {
+                format!(
+                    "ghostinshell: gisd cannot give rows of tab {}: {error}",
+                    tab.0
+                )
+            }
             None => format!("ghostinshell: gisd answered request {id}: {error}"),
-        })
-    }
-}
-
-impl Drop for RootView {
-    /// Ends the connection, which ends the reader blocked reading it.
-    fn drop(&mut self) {
-        if let Some(connection) = &self.connection {
-            let _ = connection.client.shutdown();
-        }
+        };
+        Some((asked, line))
     }
 }
 
 impl Render for RootView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        if self.palette.is_none() && (self.refocus || window.focused(cx).is_none()) {
+            self.refocus = false;
+            let terminal = self
+                .connection
+                .as_ref()
+                .filter(|_| self.message.is_none())
+                .and_then(|connection| connection.view(connection.focused?.0));
+            let target = match terminal.and_then(|terminal| terminal.read(cx).focus_handle()) {
+                Some(terminal) => terminal.clone(),
+                None => focus.clone(),
+            };
+            window.focus(&target, cx);
+        }
         let root = div()
             .relative()
             .size_full()
+            .track_focus(&focus)
             .capture_key_down(cx.listener(Self::key_down))
-            .capture_any_mouse_down(cx.listener(|root, _: &MouseDownEvent, _, _| {
+            .capture_any_mouse_down(cx.listener(|root, _: &MouseDownEvent, window, _| {
                 root.keymap.cancel();
+                // Focus follows the tree: a click moves none itself.
+                window.prevent_default();
             }));
-        let root = match (&self.message, &self.connection) {
-            (None, Some(connection)) => root.child(connection.terminal.clone()),
-            (message, _) => {
-                let text = StyledText::new(message.clone().unwrap_or_default());
+        let text = match (&self.message, &self.connection) {
+            (None, Some(connection)) => match &connection.tree {
+                Some(tree) if selected(tree).is_none() => Some(self.no_workspace.clone()),
+                _ => None,
+            },
+            (message, _) => Some(message.clone().unwrap_or_default()),
+        };
+        let root = match (text, &self.connection) {
+            (Some(text), _) => {
+                let text = StyledText::new(text);
                 self.drawn = text.layout().clone();
                 root.p_4().child(text)
             }
+            (None, Some(connection)) => root.child(connection.workspace.clone()),
+            (None, None) => root,
         };
         root.children(self.palette.clone())
     }
@@ -346,24 +602,31 @@ async fn yield_now() {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use gis_config::Config;
+    use gis_config::{Config, Rgb};
     use gis_core::actions::find;
-    use gis_core::tree::TabId;
-    use gis_proto::{Client, ClientMessage, DaemonMessage, Outcome};
-    use gpui_kit::test::TestWindowExt;
+    use gis_core::tree::{
+        Axis, Pane, PaneId, SplitTree, Tab, TabId, TabKind, Tree, Workspace, WorkspaceId,
+    };
+    use gis_proto::{Client, ClientMessage, DaemonMessage, Frame, Outcome};
+    use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-        MouseDownEvent, PlatformInput, TestAppContext, WindowHandle, point, px,
+        AnyWindowHandle, AppContext, Background, Bounds, ElementInputHandler, Entity, KeyDownEvent,
+        Keystroke, Modifiers, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point, Quad,
+        ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowHandle, font, point, px,
+        size,
     };
     use serde_json::{Map, json};
 
-    use super::{Requests, RootView, SENT_LIMIT};
+    use super::{Asked, RootView, SENT_LIMIT, Sent};
     use crate::command_palette::tests::mouse_down;
-    use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree};
+    use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, tree_on};
     use crate::reader::{ReaderWatch, read_daemon};
     use crate::startup::open_app_window;
     use crate::startup::tests::app_window;
-    use crate::terminal_view::tests::{draw, run_until, window_size};
+    use crate::tab_bar::TAB_BAR_HEIGHT;
+    use crate::terminal_element::{cell_size, hsla};
+    use crate::terminal_view::tests::{draw, pane_window_size, run_until};
+    use crate::terminal_view::{TerminalView, WRITE_TIMEOUT};
 
     /// A `RootView` with `config` on tab 3 of `daemon`, in a window sized for
     /// 80 by 24 cells of the default font, attached, its reader blocked
@@ -379,7 +642,7 @@ mod tests {
         let test_writer = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
         let watch = inbox.watch();
-        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+        let window = cx.open_window(pane_window_size(80, 24, cx), |_, cx| {
             RootView::new(config, writer, TabId(3), inbox, cx)
         });
         draw(window, cx);
@@ -450,7 +713,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn criterion_6_a_key_and_a_chord_send_requests_and_no_input(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-hotkeys", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-hotkeys", tree_on(3), json!({}));
         let (window, _, client) = attached(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window.into(), "cmd-t cmd-k z");
         let received = received_by(&daemon, &client, 1001);
@@ -463,7 +726,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn criterion_7_a_cancelled_chord_and_a_held_key_send_nothing(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-held", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-held", tree_on(3), json!({}));
         let (window, _, client) = attached(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window.into(), "cmd-k x cmd-c");
         let received = received_by(&daemon, &client, 1001);
@@ -478,7 +741,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_modifier_alone_keeps_a_chord_and_a_click_ends_it(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-chord-end", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-chord-end", tree_on(3), json!({}));
         let (window, _, client) = attached(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window.into(), "cmd-k shift z");
         let received = received_by(&daemon, &client, 1001);
@@ -488,7 +751,7 @@ mod tests {
         cx.simulate_keystrokes(window.into(), "cmd-k");
         let click = MouseDownEvent {
             button: MouseButton::Left,
-            position: point(px(10.), px(10.)),
+            position: point(px(10.), px(40.)),
             modifiers: Modifiers::none(),
             click_count: 1,
             first_mouse: false,
@@ -502,7 +765,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_held_key_runs_its_action_once_and_types_nothing(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-repeat", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-repeat", tree_on(3), json!({}));
         let (window, _, client) = attached(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window.into(), "cmd-t");
         repeat(window, "cmd-t", cx);
@@ -523,7 +786,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn actions_after_gisd_went_away_are_dropped(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-actions-closed", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-actions-closed", tree_on(3), json!({}));
         let (window, watch, _) = attached(&daemon, Config::default(), cx);
         daemon.close();
         run_until(window, cx, "the reader's end", |_| watch.ended());
@@ -535,7 +798,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn results_are_taken_and_an_error_names_its_action(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-results", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-results", tree_on(3), json!({}));
         let (window, _, client) = attached(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window.into(), "cmd-t");
         received_by(&daemon, &client, 1001);
@@ -545,7 +808,9 @@ mod tests {
                     root.connection
                         .as_ref()
                         .unwrap()
-                        .requests
+                        .link
+                        .sent
+                        .borrow()
                         .unanswered
                         .is_empty()
                 })
@@ -568,32 +833,46 @@ mod tests {
     }
 
     #[test]
-    fn an_error_result_is_one_line_with_its_action() {
-        let mut requests = Requests::default();
-        requests.sent(1, "pane.zoom");
-        requests.sent(2, "tab.new-terminal");
-        let error = Outcome::Error("gisd cannot run pane.zoom yet".into());
+    fn an_error_result_is_one_line_with_what_its_id_asked() {
+        let mut sent = Sent::default();
+        assert_eq!(sent.take(Asked::Action("pane.zoom")), 1);
+        assert_eq!(sent.take(Asked::Rows(TabId(21))), 2);
+        assert_eq!(sent.take(Asked::Action("tab.new-terminal")), 3);
+        let line = |answer: Option<(Option<Asked>, String)>| answer.map(|(_, line)| line);
+        let error = Outcome::Error("not yet".into());
         assert_eq!(
-            requests.answered(1, &error).as_deref(),
-            Some("ghostinshell: gisd cannot run pane.zoom: gisd cannot run pane.zoom yet")
+            line(sent.answered(1, &error)).as_deref(),
+            Some("ghostinshell: gisd cannot run pane.zoom: not yet")
         );
         assert_eq!(
-            requests.answered(1, &error).as_deref(),
-            Some("ghostinshell: gisd answered request 1: gisd cannot run pane.zoom yet")
+            line(sent.answered(1, &error)).as_deref(),
+            Some("ghostinshell: gisd answered request 1: not yet")
         );
-        assert_eq!(requests.answered(2, &Outcome::Ok(json!({}))), None);
-        assert!(requests.unanswered.is_empty());
+        assert_eq!(
+            sent.answered(2, &error),
+            Some((
+                Some(Asked::Rows(TabId(21))),
+                "ghostinshell: gisd cannot give rows of tab 21: not yet".into()
+            ))
+        );
+        assert_eq!(sent.answered(3, &Outcome::Ok(json!({}))), None);
+        assert!(sent.unanswered.is_empty());
 
-        for id in 0..SENT_LIMIT as u64 * 2 {
-            requests.sent(id, "tab.close");
+        for _ in 0..SENT_LIMIT * 2 {
+            sent.take(Asked::Action("tab.close"));
         }
-        assert_eq!(requests.unanswered.len(), SENT_LIMIT);
-        assert_eq!(requests.unanswered[0].0, SENT_LIMIT as u64);
+        assert_eq!(sent.unanswered.len(), SENT_LIMIT);
+        assert_eq!(sent.unanswered[0].0, 3 + SENT_LIMIT as u64 + 1);
+        assert_eq!(
+            line(sent.answered(4, &error)).as_deref(),
+            Some("ghostinshell: gisd answered request 4: not yet"),
+            "the oldest, dropped when the list was full, is named by its id"
+        );
     }
 
     #[gpui_kit::test]
     fn closing_the_window_ends_the_connection_and_the_reader(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-close", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-close", tree_on(3), json!({}));
         let (window, watch, _) = attached(&daemon, Config::default(), cx);
         assert!(!watch.ended());
 
@@ -613,7 +892,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_daemon_that_goes_away_is_named(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-gone", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-gone", tree_on(3), json!({}));
         let (window, _, _) = attached(&daemon, Config::default(), cx);
         daemon.close();
         run_until(window, cx, "the closed connection named", |cx| {
@@ -630,7 +909,7 @@ mod tests {
     fn criterion_7_a_larger_font_size_attaches_with_fewer_cols(cx: &mut TestAppContext) {
         let mut cols = Vec::new();
         for (name, font_size) in [("root-font-13", 13.0), ("root-font-26", 26.0)] {
-            let daemon = FakeDaemon::start(name, empty_tree(), json!({}));
+            let daemon = FakeDaemon::start(name, tree_on(3), json!({}));
             let config = Config {
                 font_size,
                 ..Config::default()
@@ -679,7 +958,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn criterion_6_the_palette_takes_what_is_typed_and_gives_focus_back(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-palette-focus", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-palette-focus", tree_on(3), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window, "cmd-shift-p");
         cx.simulate_input(window, "abc");
@@ -701,7 +980,7 @@ mod tests {
     fn criterion_7_keys_run_nothing_while_the_palette_is_open_and_its_action_runs(
         cx: &mut TestAppContext,
     ) {
-        let daemon = FakeDaemon::start("root-palette-keys", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-palette-keys", tree_on(3), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window, "cmd-shift-p");
         draw(window, cx);
@@ -744,7 +1023,7 @@ mod tests {
     /// under it; one inside the palette closes nothing.
     #[gpui_kit::test]
     fn a_mouse_down_on_the_backdrop_closes_the_palette(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("root-palette-click", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("root-palette-click", tree_on(3), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window, "cmd-shift-p");
         draw(window, cx);
@@ -786,5 +1065,1033 @@ mod tests {
             .unwrap();
         let text = window.read_with(cx, |view, _| view.drawn.text()).unwrap();
         assert!(text.contains("/nowhere/gisd"), "drew {text:?}");
+    }
+
+    const A: u64 = 10;
+    const B: u64 = 20;
+    const C: u64 = 30;
+    const ZSH: u64 = 11;
+    const VIM: u64 = 12;
+    const B_TAB: u64 = 21;
+    const C_TAB: u64 = 31;
+
+    fn pane(id: u64, tabs: &[(u64, &str)], active: u64) -> Pane {
+        Pane {
+            id: PaneId(id),
+            tabs: tabs
+                .iter()
+                .map(|&(id, title)| Tab {
+                    id: TabId(id),
+                    title: title.into(),
+                    kind: TabKind::Terminal { pid: None },
+                })
+                .collect(),
+            active_tab: TabId(active),
+        }
+    }
+
+    fn leaf(id: u64) -> SplitTree {
+        SplitTree::Leaf(PaneId(id))
+    }
+
+    fn split(axis: Axis, ratio: f32, first: SplitTree, second: SplitTree) -> SplitTree {
+        SplitTree::Split {
+            axis,
+            ratio,
+            children: Box::new([first, second]),
+        }
+    }
+
+    fn workspace(id: u64, root: SplitTree, panes: Vec<Pane>, focused: u64) -> Workspace {
+        Workspace {
+            id: WorkspaceId(id),
+            title: format!("Workspace {id}"),
+            directory: None,
+            branch: None,
+            root,
+            panes,
+            focused_pane: PaneId(focused),
+            zoomed_pane: None,
+        }
+    }
+
+    /// A tree of `workspaces`, the first selected.
+    fn tree_of(workspaces: Vec<Workspace>) -> Tree {
+        let mut tree = Tree::new();
+        tree.window.selected_workspace = workspaces.first().map(|w| w.id);
+        tree.window.workspaces = workspaces;
+        tree
+    }
+
+    /// Criterion 1's workspace: A, focused, with `zsh` and `vim`, `vim`
+    /// active, beside B over C.
+    fn three_panes() -> Tree {
+        let root = split(
+            Axis::Right,
+            0.3,
+            leaf(A),
+            split(Axis::Down, 0.5, leaf(B), leaf(C)),
+        );
+        let panes = vec![
+            pane(A, &[(ZSH, "zsh"), (VIM, "vim")], VIM),
+            pane(B, &[(B_TAB, "b")], B_TAB),
+            pane(C, &[(C_TAB, "c")], C_TAB),
+        ];
+        tree_of(vec![workspace(1, root, panes, A)])
+    }
+
+    /// `tree` with its first workspace changed by `change`.
+    fn changed(tree: &Tree, change: impl FnOnce(&mut Workspace)) -> Tree {
+        let mut tree = tree.clone();
+        change(&mut tree.window.workspaces[0]);
+        tree
+    }
+
+    /// A `RootView` on a `FakeDaemon` in a window from `open_app_window`,
+    /// and what the test reads and writes through.
+    struct Panes {
+        daemon: FakeDaemon,
+        window: AnyWindowHandle,
+        root: Entity<RootView>,
+        client: Client,
+        /// How many things `daemon` had received at the last `news`.
+        seen: usize,
+        marker: u64,
+        syncs: u64,
+    }
+
+    /// Runs the UI without drawing until `done`.
+    fn settle(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    impl Panes {
+        /// A `RootView` made on `tab` of a `FakeDaemon` serving `tree`, in a
+        /// 1000 by 600 window, given the first tree before its first draw,
+        /// then drawn.
+        fn open(name: &str, tree: &Tree, tab: u64, cx: &mut TestAppContext) -> Panes {
+            cx.executor().allow_parking();
+            let daemon = FakeDaemon::start(name, serde_json::to_value(tree).unwrap(), json!({}));
+            let client = daemon.connect();
+            let writer = client.try_clone().unwrap();
+            let test_writer = client.try_clone().unwrap();
+            let inbox = read_daemon(client).unwrap();
+            let opening = cx.update(|cx| {
+                open_app_window(Some(size(px(1000.), px(600.))), cx, move |_, cx| {
+                    cx.new(|cx| RootView::new(Config::default(), writer, TabId(tab), inbox, cx))
+                })
+            });
+            let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
+            settle(cx, "the first tree", |cx| {
+                root.read_with(cx, |root, _| {
+                    root.connection.as_ref().is_some_and(|c| c.tree.is_some())
+                })
+            });
+            draw(window, cx);
+            cx.run_until_parked();
+            Panes {
+                daemon,
+                window,
+                root,
+                client: test_writer,
+                seen: 0,
+                marker: 1000,
+                syncs: 0,
+            }
+        }
+
+        /// Sends `tree` and runs until the view took it.
+        fn tree(&mut self, tree: &Tree, cx: &mut TestAppContext) {
+            self.daemon
+                .send(&DaemonMessage::Tree { tree: tree.clone() });
+            self.sync(cx);
+        }
+
+        /// Runs until the view took everything the daemon sent before.
+        fn sync(&mut self, cx: &mut TestAppContext) {
+            self.syncs += 1;
+            let line = format!("sync {}", self.syncs);
+            self.daemon.send(&DaemonMessage::Result {
+                id: 1_000_000 + self.syncs,
+                outcome: Outcome::Error(line.clone()),
+            });
+            let root = self.root.clone();
+            run_until(self.window, cx, &line, |cx| {
+                root.read_with(cx, |root, _| {
+                    root.reported
+                        .last()
+                        .is_some_and(|last| last.ends_with(&line))
+                })
+            });
+            cx.run_until_parked();
+        }
+
+        /// The messages `daemon` received since the last call, markers left out.
+        fn news(&mut self) -> Vec<ClientMessage> {
+            self.marker += 1;
+            let received = received_by(&self.daemon, &self.client, self.marker);
+            let news = received[self.seen..]
+                .iter()
+                .filter_map(|received| match received {
+                    Received::Message(ClientMessage::Detach { tab }) if *tab >= 1000 => None,
+                    Received::Message(ClientMessage::Hello { .. }) => None,
+                    Received::Message(message) => Some(message.clone()),
+                    Received::Frame(_) => None,
+                })
+                .collect();
+            self.seen = received.len();
+            news
+        }
+
+        /// The input frames `daemon` received since the last `news`, which
+        /// this call is.
+        fn frames(&mut self) -> Vec<(u64, Vec<u8>)> {
+            self.marker += 1;
+            let received = received_by(&self.daemon, &self.client, self.marker);
+            let frames = received[self.seen..]
+                .iter()
+                .filter_map(|received| match received {
+                    Received::Frame(frame) => Some((frame.tab, frame.bytes.clone())),
+                    Received::Message(_) => None,
+                })
+                .collect();
+            self.seen = received.len();
+            frames
+        }
+
+        fn bounds(&self, selector: &'static str, cx: &mut TestAppContext) -> Bounds<Pixels> {
+            VisualTestContext::from_window(self.window, cx)
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("nothing drawn as {selector}"))
+        }
+
+        /// The tabs with a view, in layout order.
+        fn views(&self, cx: &TestAppContext) -> Vec<u64> {
+            self.root.read_with(cx, |root, _| {
+                let connection = root.connection.as_ref().unwrap();
+                connection.views.iter().map(|(tab, _)| tab.0).collect()
+            })
+        }
+
+        fn view(&self, tab: u64, cx: &TestAppContext) -> Entity<TerminalView> {
+            self.root.read_with(cx, |root, _| {
+                root.connection.as_ref().unwrap().view(tab).unwrap().clone()
+            })
+        }
+
+        /// What has focus: `root`, `palette`, `tab <id>` or `nothing`.
+        fn focus(&self, cx: &mut TestAppContext) -> String {
+            let root = self.root.clone();
+            cx.update_window(self.window, |_, window, cx| {
+                let Some(focused) = window.focused(cx) else {
+                    return "nothing".to_owned();
+                };
+                let root = root.read(cx);
+                if root.focus.as_ref() == Some(&focused) {
+                    return "root".to_owned();
+                }
+                if let Some(palette) = &root.palette
+                    && palette.read(cx).focus_handle() == &focused
+                {
+                    return "palette".to_owned();
+                }
+                let connection = root.connection.as_ref().unwrap();
+                for (tab, view) in &connection.views {
+                    if view.read(cx).focus_handle() == Some(&focused) {
+                        return format!("tab {}", tab.0);
+                    }
+                }
+                "elsewhere".to_owned()
+            })
+            .unwrap()
+        }
+
+        fn draw(&self, cx: &mut TestAppContext) {
+            draw(self.window, cx);
+            cx.run_until_parked();
+        }
+
+        fn row_0(&self, tab: u64, cx: &TestAppContext) -> String {
+            let view = self.view(tab, cx);
+            view.read_with(cx, |view, _| view.grid().row_text(0).trim_end().to_owned())
+        }
+    }
+
+    /// Bounds as whole pixels: x, y, width, height.
+    fn whole(bounds: Bounds<Pixels>) -> (i32, i32, i32, i32) {
+        let round = |pixels: Pixels| f32::from(pixels).round() as i32;
+        (
+            round(bounds.origin.x),
+            round(bounds.origin.y),
+            round(bounds.size.width),
+            round(bounds.size.height),
+        )
+    }
+
+    /// The cells a pane of `bounds` gives its terminal, below its tab bar
+    /// and inside its 1 px border.
+    fn cells(bounds: Bounds<Pixels>, cx: &TestAppContext) -> (u16, u16) {
+        let config = Config::default();
+        let cell = cell_size(
+            cx.text_system(),
+            &font(config.font_family),
+            px(config.font_size),
+        );
+        let width = bounds.size.width - px(2.);
+        let height = bounds.size.height - px(2. + TAB_BAR_HEIGHT);
+        (
+            (width / cell.width).floor() as u16,
+            (height / cell.height).floor() as u16,
+        )
+    }
+
+    fn attach(tab: u64, (cols, rows): (u16, u16)) -> ClientMessage {
+        ClientMessage::Attach { tab, cols, rows }
+    }
+
+    fn resize(tab: u64, (cols, rows): (u16, u16)) -> ClientMessage {
+        ClientMessage::Resize { tab, cols, rows }
+    }
+
+    fn detach(tab: u64) -> ClientMessage {
+        ClientMessage::Detach { tab }
+    }
+
+    /// Sorted by tab, then kind, so that the order views are made and
+    /// dropped in does not matter.
+    fn by_tab(mut messages: Vec<ClientMessage>) -> Vec<ClientMessage> {
+        let key = |message: &ClientMessage| match message {
+            ClientMessage::Attach { tab, .. } => (*tab, 0),
+            ClientMessage::Resize { tab, .. } => (*tab, 1),
+            ClientMessage::Detach { tab } => (*tab, 2),
+            _ => (u64::MAX, 3),
+        };
+        messages.sort_by_key(key);
+        messages
+    }
+
+    /// For each tab attached or resized in `messages`, by tab: how many
+    /// times it was attached, and the last size it was sent. The tab
+    /// `RootView` is made with is drawn alone before the first tree, so it
+    /// may be resized once when the tree places it.
+    fn sizes(messages: &[ClientMessage]) -> Vec<(u64, usize, (u16, u16))> {
+        let mut sizes: Vec<(u64, usize, (u16, u16))> = Vec::new();
+        for message in messages {
+            let (tab, attached, cells) = match *message {
+                ClientMessage::Attach { tab, cols, rows } => (tab, 1, (cols, rows)),
+                ClientMessage::Resize { tab, cols, rows } => (tab, 0, (cols, rows)),
+                _ => continue,
+            };
+            match sizes.iter_mut().find(|(id, _, _)| *id == tab) {
+                Some(entry) => {
+                    entry.1 += attached;
+                    entry.2 = cells;
+                }
+                None => sizes.push((tab, attached, cells)),
+            }
+        }
+        sizes.sort();
+        sizes
+    }
+
+    fn center(bounds: Bounds<Pixels>) -> Point<Pixels> {
+        bounds.center()
+    }
+
+    fn click(window: AnyWindowHandle, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn quads(window: AnyWindowHandle, cx: &mut TestAppContext) -> (Vec<Quad>, f32) {
+        cx.update_window(window, |_, window, _| {
+            (window.painted_quads(), window.scale_factor())
+        })
+        .unwrap()
+    }
+
+    fn request(action: &str, arg: &str, id: u64) -> ClientMessage {
+        let mut args = Map::new();
+        args.insert(arg.to_owned(), id.into());
+        ClientMessage::Request {
+            id: 0,
+            action: action.to_owned(),
+            args,
+        }
+    }
+
+    /// The `request`s among `messages`, their ids set to 0.
+    fn asked(messages: &[ClientMessage]) -> Vec<ClientMessage> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Request { action, args, .. } => Some(ClientMessage::Request {
+                    id: 0,
+                    action: action.clone(),
+                    args: args.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn criterion_1_panes_are_drawn_at_their_ratios(cx: &mut TestAppContext) {
+        let panes = Panes::open("panes-ratios", &three_panes(), VIM, cx);
+        assert_eq!(whole(panes.bounds("pane-10", cx)), (0, 0, 300, 600));
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (300, 0, 700, 300));
+        assert_eq!(whole(panes.bounds("pane-30", cx)), (300, 300, 700, 300));
+    }
+
+    #[gpui_kit::test]
+    fn criterion_2_each_pane_attaches_its_tab_and_a_zoom_detaches_and_resizes(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-attach", &tree, VIM, cx);
+        let size_of = |selector, panes: &Panes, cx: &mut TestAppContext| {
+            cells(panes.bounds(selector, cx), cx)
+        };
+        let (a, b, c) = (
+            size_of("pane-10", &panes, cx),
+            size_of("pane-20", &panes, cx),
+            size_of("pane-30", &panes, cx),
+        );
+        assert_eq!(
+            sizes(&panes.news()),
+            [(VIM, 1, a), (B_TAB, 1, b), (C_TAB, 1, c)]
+        );
+        for _ in 0..5 {
+            panes.draw(cx);
+        }
+        assert_eq!(panes.news(), []);
+
+        let zoomed = changed(&tree, |w| {
+            w.zoomed_pane = Some(PaneId(B));
+            w.focused_pane = PaneId(B);
+        });
+        panes.tree(&zoomed, cx);
+        panes.draw(cx);
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (0, 0, 1000, 600));
+        let full = size_of("pane-20", &panes, cx);
+        assert_eq!(
+            by_tab(panes.news()),
+            [detach(VIM), resize(B_TAB, full), detach(C_TAB)]
+        );
+        assert_eq!(panes.views(cx), [B_TAB]);
+
+        panes.tree(&zoomed, cx);
+        for _ in 0..5 {
+            panes.draw(cx);
+        }
+        assert_eq!(panes.news(), []);
+    }
+
+    #[gpui_kit::test]
+    fn criterion_3_tab_bars_and_borders_show_the_tree_and_clicks_send_actions(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = tree_of(vec![workspace(
+            1,
+            split(Axis::Right, 0.5, leaf(A), leaf(B)),
+            vec![
+                pane(A, &[(ZSH, "zsh"), (VIM, "vim")], VIM),
+                pane(B, &[(B_TAB, "b")], B_TAB),
+            ],
+            A,
+        )]);
+        let mut panes = Panes::open("panes-bars", &tree, VIM, cx);
+        let titles = panes.root.read_with(cx, |root, cx| {
+            let workspace = root.connection.as_ref().unwrap().workspace.read(cx);
+            let titles: Vec<String> = workspace.panes()[0]
+                .tab_bar()
+                .titles()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            titles
+        });
+        assert_eq!(titles, ["zsh", "vim"]);
+        let (zsh, vim) = (panes.bounds("tab-11", cx), panes.bounds("tab-12", cx));
+        assert!(
+            zsh.right() <= vim.left() && zsh.top() == vim.top(),
+            "{zsh:?} {vim:?}"
+        );
+
+        let theme = Config::default().theme;
+        let (quads, scale) = quads(panes.window, cx);
+        // A 1 px border is painted as quads at the pane's bounds filled
+        // with its colour, one an edge.
+        let border = |bounds: Bounds<Pixels>| {
+            let bounds = bounds.scale(scale);
+            let mut colours: Vec<Background> = Vec::new();
+            for quad in quads.iter().filter(|quad| quad.bounds == bounds) {
+                if !colours.contains(&quad.background) {
+                    colours.push(quad.background);
+                }
+            }
+            colours
+        };
+        let filled = |bounds: Bounds<Pixels>, colour: Rgb| {
+            let bounds = bounds.scale(scale);
+            let colour: Background = hsla(colour).into();
+            quads
+                .iter()
+                .any(|quad| quad.bounds == bounds && quad.background == colour)
+        };
+        assert_eq!(
+            border(panes.bounds("pane-10", cx)),
+            [hsla(theme.pane_border_focused).into()]
+        );
+        assert_eq!(
+            border(panes.bounds("pane-20", cx)),
+            [hsla(theme.pane_border).into()]
+        );
+        assert!(filled(vim, theme.tab_active));
+        assert!(!filled(zsh, theme.tab_active));
+        let window = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(600.))).scale(scale);
+        let full: Vec<_> = quads.iter().filter(|quad| quad.bounds == window).collect();
+        assert_eq!(
+            full.len(),
+            1,
+            "only gpui-kit's Root fills the window: {full:?}"
+        );
+
+        click(panes.window, center(zsh), cx);
+        let on_b = center(panes.bounds("pane-20", cx));
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: on_b,
+            modifiers: Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let went_on = cx
+            .update_window(panes.window, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseDown(down), cx)
+            })
+            .unwrap();
+        assert!(
+            went_on.propagate,
+            "the mouse down on B's terminal was stopped"
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            asked(&panes.news()),
+            [
+                request("tab.select", "tab", ZSH),
+                request("pane.focus", "pane", B)
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn criterion_4_unzoomed_panes_attach_again_and_output_reaches_its_tab_only(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-unzoom", &tree, VIM, cx);
+        let zoomed = changed(&tree, |w| w.zoomed_pane = Some(PaneId(B)));
+        panes.tree(&zoomed, cx);
+        panes.draw(cx);
+        panes.news();
+
+        panes.tree(&tree, cx);
+        panes.draw(cx);
+        let size_of = |selector, panes: &Panes, cx: &mut TestAppContext| {
+            cells(panes.bounds(selector, cx), cx)
+        };
+        let (a, b, c) = (
+            size_of("pane-10", &panes, cx),
+            size_of("pane-20", &panes, cx),
+            size_of("pane-30", &panes, cx),
+        );
+        assert_eq!(
+            by_tab(panes.news()),
+            [attach(VIM, a), resize(B_TAB, b), attach(C_TAB, c)]
+        );
+        assert_eq!(whole(panes.bounds("pane-10", cx)), (0, 0, 300, 600));
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (300, 0, 700, 300));
+        assert_eq!(whole(panes.bounds("pane-30", cx)), (300, 300, 700, 300));
+
+        for (tab, bytes) in [(99, &b"nowhere"[..]), (C_TAB, b"c only")] {
+            panes.daemon.send_frame(&Frame {
+                tab,
+                bytes: bytes.to_vec(),
+            });
+        }
+        run_until(panes.window, cx, "c only in C", |cx| {
+            panes.row_0(C_TAB, cx) == "c only"
+        });
+        assert_eq!(panes.row_0(VIM, cx), "");
+        assert_eq!(panes.row_0(B_TAB, cx), "");
+        assert_eq!(panes.views(cx), [VIM, B_TAB, C_TAB]);
+    }
+
+    fn wheel_over(window: AnyWindowHandle, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window(window, cx).simulate_event(ScrollEvent {
+            position: at,
+            delta: ScrollDelta::Lines(point(0., 10.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    fn rows_ids(messages: &[ClientMessage]) -> Vec<(u64, u64)> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Rows { id, tab, .. } => Some((*id, *tab)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn criterion_5_rows_and_requests_take_ids_from_one_counter(cx: &mut TestAppContext) {
+        let mut panes = Panes::open("panes-ids", &three_panes(), VIM, cx);
+        panes.news();
+        wheel_over(panes.window, center(panes.bounds("pane-20", cx)), cx);
+        cx.simulate_keystrokes(panes.window, "cmd-t");
+        let news = panes.news();
+        let rows = rows_ids(&news);
+        let request = news.iter().find_map(|message| match message {
+            ClientMessage::Request { id, action, .. } if action == "tab.new-terminal" => Some(*id),
+            _ => None,
+        });
+        let (Some(request), [(rows, B_TAB)]) = (request, rows.as_slice()) else {
+            panic!("no request and one rows of B's tab in {news:?}");
+        };
+        assert_ne!(*rows, request);
+
+        panes.daemon.send(&DaemonMessage::Result {
+            id: *rows,
+            outcome: Outcome::Error("no rows today".into()),
+        });
+        panes.sync(cx);
+        let reported = panes.root.read_with(cx, |root, _| root.reported.clone());
+        assert_eq!(
+            reported[0],
+            format!("ghostinshell: gisd cannot give rows of tab {B_TAB}: no rows today")
+        );
+        assert!(
+            !reported
+                .iter()
+                .any(|line| line.contains("tab.new-terminal"))
+        );
+        let live = panes
+            .view(B_TAB, cx)
+            .read_with(cx, |view, _| view.asked().is_none());
+        assert!(live, "B's view still waits for the rows gisd refused");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_6_with_no_workspace_root_holds_focus_and_names_cmd_n(cx: &mut TestAppContext) {
+        let mut panes = Panes::open("panes-none", &Tree::new(), 3, cx);
+        let news = panes.news();
+        let subscribes = news
+            .iter()
+            .filter(|message| **message == ClientMessage::Subscribe)
+            .count();
+        assert_eq!(subscribes, 1, "{news:?}");
+        assert!(
+            !news
+                .iter()
+                .any(|message| matches!(message, ClientMessage::GetTree { .. }))
+        );
+        let text = panes
+            .root
+            .read_with(cx, |root, _| root.drawn.text().to_string());
+        assert!(text.contains("cmd+n"), "drew {text:?}");
+        assert_eq!(panes.focus(cx), "root");
+        assert_eq!(panes.views(cx), Vec::<u64>::new());
+
+        cx.simulate_keystrokes(panes.window, "cmd-n");
+        assert_eq!(
+            asked(&panes.news()),
+            [ClientMessage::Request {
+                id: 0,
+                action: "workspace.new".into(),
+                args: Map::new(),
+            }]
+        );
+
+        panes.tree(&serde_json::from_value(tree_on(5)).unwrap(), cx);
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "tab 5");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_7_focus_follows_the_tree_but_never_leaves_the_palette(cx: &mut TestAppContext) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-focus", &tree, VIM, cx);
+        assert_eq!(panes.focus(cx), "tab 12");
+        let a = panes.view(VIM, cx);
+        let a_bounds = panes.bounds("pane-10", cx);
+        let underlines = cx
+            .update_window(panes.window, |_, window, cx| {
+                let mut input =
+                    TestInput::new(ElementInputHandler::new(a_bounds, a.clone()), window);
+                input.compose_text(None, "に", None, cx);
+                window.painted_underlines().len()
+            })
+            .unwrap();
+        assert_eq!(underlines, 1, "nothing composed in A");
+
+        let on_b = changed(&tree, |w| w.focused_pane = PaneId(B));
+        panes.tree(&on_b, cx);
+        panes.draw(cx);
+        cx.simulate_keystrokes(panes.window, "x");
+        assert_eq!(panes.frames(), [(B_TAB, b"x".to_vec())]);
+        let underlines = cx
+            .update_window(panes.window, |_, window, _| {
+                window.painted_underlines().len()
+            })
+            .unwrap();
+        assert_eq!(
+            underlines, 0,
+            "A's marked text is still drawn without focus"
+        );
+        assert!(a.read_with(cx, |a, _| a.marked().is_empty()));
+
+        cx.simulate_keystrokes(panes.window, "cmd-shift-p");
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "palette");
+        let renamed = changed(&on_b, |w| w.panes[1].tabs[0].title = "renamed".into());
+        panes.tree(&renamed, cx);
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "palette");
+        cx.simulate_keystrokes(panes.window, "escape");
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "tab 21");
+
+        let b_closed = changed(&renamed, |w| {
+            w.root = split(Axis::Right, 0.3, leaf(A), leaf(C));
+            w.panes.remove(1);
+            w.focused_pane = PaneId(C);
+        });
+        panes.tree(&b_closed, cx);
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "tab 31");
+        cx.simulate_keystrokes(panes.window, "y");
+        assert_eq!(panes.frames(), [(C_TAB, b"y".to_vec())]);
+
+        panes.daemon.close();
+        let root = panes.root.clone();
+        run_until(panes.window, cx, "the closed connection", |cx| {
+            root.read_with(cx, |root, _| root.message.is_some())
+        });
+        assert_eq!(panes.focus(cx), "root");
+    }
+
+    /// The palette took focus from C's view; a tree drops that view and
+    /// focuses A while the palette is open: it keeps focus, and once it
+    /// closes, A's view has it.
+    #[gpui_kit::test]
+    fn a_palette_closing_onto_a_dropped_view_gives_focus_to_the_trees(cx: &mut TestAppContext) {
+        let tree = changed(&three_panes(), |w| w.focused_pane = PaneId(C));
+        let mut panes = Panes::open("panes-palette-drop", &tree, C_TAB, cx);
+        assert_eq!(panes.focus(cx), "tab 31");
+        cx.simulate_keystrokes(panes.window, "cmd-shift-p");
+        panes.draw(cx);
+        let c_closed = changed(&tree, |w| {
+            w.root = split(Axis::Right, 0.3, leaf(A), leaf(B));
+            w.panes.remove(2);
+            w.focused_pane = PaneId(A);
+        });
+        panes.tree(&c_closed, cx);
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "palette");
+        cx.simulate_keystrokes(panes.window, "escape");
+        panes.draw(cx);
+        assert_eq!(panes.focus(cx), "tab 12");
+        cx.simulate_keystrokes(panes.window, "z");
+        assert_eq!(panes.frames(), [(VIM, b"z".to_vec())]);
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_tab_off_screen_leaves_focus_on_root_and_another_workspace_swaps_views(
+        cx: &mut TestAppContext,
+    ) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-hidden-focus", &tree, VIM, cx);
+        panes.news();
+        let zoomed_elsewhere = changed(&tree, |w| w.zoomed_pane = Some(PaneId(B)));
+        panes.tree(&zoomed_elsewhere, cx);
+        panes.draw(cx);
+        assert_eq!(panes.views(cx), [B_TAB]);
+        assert_eq!(panes.focus(cx), "root");
+        cx.simulate_keystrokes(panes.window, "x cmd-t");
+        let news = panes.news();
+        assert_eq!(
+            asked(&news),
+            [ClientMessage::Request {
+                id: 0,
+                action: "tab.new-terminal".into(),
+                args: Map::new(),
+            }]
+        );
+
+        let mut two = tree.clone();
+        two.window.workspaces.push(workspace(
+            2,
+            leaf(40),
+            vec![pane(40, &[(41, "w2")], 41)],
+            40,
+        ));
+        two.window.selected_workspace = Some(WorkspaceId(2));
+        panes.tree(&two, cx);
+        panes.draw(cx);
+        let full = cells(panes.bounds("pane-40", cx), cx);
+        assert_eq!(by_tab(panes.news()), [detach(B_TAB), attach(41, full)]);
+        assert_eq!(panes.views(cx), [41]);
+        assert_eq!(panes.focus(cx), "tab 41");
+        assert_eq!(panes.frames(), []);
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_with_no_tabs_draws_its_bar_and_no_view(cx: &mut TestAppContext) {
+        let tree = tree_of(vec![workspace(
+            1,
+            split(Axis::Right, 0.5, leaf(A), leaf(B)),
+            vec![pane(A, &[(VIM, "vim")], VIM), pane(B, &[], 99)],
+            B,
+        )]);
+        let mut panes = Panes::open("panes-empty-pane", &tree, VIM, cx);
+        assert_eq!(whole(panes.bounds("pane-20", cx)), (500, 0, 500, 600));
+        assert_eq!(panes.views(cx), [VIM]);
+        assert_eq!(panes.focus(cx), "root");
+        let a = cells(panes.bounds("pane-10", cx), cx);
+        assert_eq!(sizes(&panes.news()), [(VIM, 1, a)]);
+    }
+
+    #[gpui_kit::test]
+    fn rows_and_a_screen_for_a_tab_hidden_while_in_flight_are_dropped(cx: &mut TestAppContext) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-in-flight", &tree, VIM, cx);
+        panes.news();
+        wheel_over(panes.window, center(panes.bounds("pane-10", cx)), cx);
+        let [(rows, VIM)] = rows_ids(&panes.news())[..] else {
+            panic!("no rows for A's tab");
+        };
+        let zoomed = changed(&tree, |w| {
+            w.zoomed_pane = Some(PaneId(B));
+            w.focused_pane = PaneId(B);
+        });
+        panes.tree(&zoomed, cx);
+        panes.draw(cx);
+        panes.daemon.send(&DaemonMessage::Rows {
+            id: rows,
+            tab: VIM,
+            from: 0,
+            count: 0,
+            history: 40,
+        });
+        panes.daemon.send_frame(&Frame {
+            tab: VIM,
+            bytes: Vec::new(),
+        });
+        panes.daemon.send_screen(VIM, b"hidden");
+        panes.daemon.send_screen(C_TAB, b"hidden too");
+        panes.sync(cx);
+        panes.draw(cx);
+        assert_eq!(panes.views(cx), [B_TAB]);
+        let kept = panes.root.read_with(cx, |root, _| {
+            let sent = root.connection.as_ref().unwrap().link.sent.borrow();
+            sent.unanswered.iter().any(|(id, _)| *id == rows)
+        });
+        assert!(!kept, "the answered rows id is still kept");
+        let news = panes.news();
+        assert!(
+            !news
+                .iter()
+                .any(|message| matches!(message, ClientMessage::Attach { .. })),
+            "{news:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_moving_to_another_pane_keeps_its_view(cx: &mut TestAppContext) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-move", &tree, VIM, cx);
+        panes.news();
+        let before = panes.view(C_TAB, cx).entity_id();
+        let moved = changed(&tree, |w| {
+            w.root = split(Axis::Right, 0.3, leaf(A), leaf(B));
+            let c = w.panes.remove(2);
+            w.panes[0].tabs.extend(c.tabs);
+            w.panes[0].active_tab = TabId(C_TAB);
+        });
+        panes.tree(&moved, cx);
+        panes.draw(cx);
+        let (a, b) = (
+            cells(panes.bounds("pane-10", cx), cx),
+            cells(panes.bounds("pane-20", cx), cx),
+        );
+        assert_eq!(
+            by_tab(panes.news()),
+            [detach(VIM), resize(B_TAB, b), resize(C_TAB, a)]
+        );
+        assert_eq!(panes.view(C_TAB, cx).entity_id(), before);
+        assert_eq!(panes.views(cx), [C_TAB, B_TAB]);
+    }
+
+    #[gpui_kit::test]
+    fn fifty_tabs_in_eight_panes_hold_eight_views_and_a_resize_sizes_only_those(
+        cx: &mut TestAppContext,
+    ) {
+        let quarter = |first: u64| {
+            split(
+                Axis::Down,
+                0.5,
+                split(Axis::Right, 0.5, leaf(first), leaf(first + 1)),
+                split(Axis::Right, 0.5, leaf(first + 2), leaf(first + 3)),
+            )
+        };
+        let root = split(Axis::Right, 0.5, quarter(1), quarter(5));
+        let mut next = 100;
+        let panes_of: Vec<Pane> = (1..=8)
+            .map(|id| {
+                let count = if id <= 2 { 7 } else { 6 };
+                let tabs: Vec<(u64, String)> = (0..count)
+                    .map(|_| {
+                        next += 1;
+                        (next, format!("t{next}"))
+                    })
+                    .collect();
+                let refs: Vec<(u64, &str)> = tabs
+                    .iter()
+                    .map(|(id, title)| (*id, title.as_str()))
+                    .collect();
+                pane(id, &refs, tabs.last().unwrap().0)
+            })
+            .collect();
+        assert_eq!(panes_of.iter().map(|p| p.tabs.len()).sum::<usize>(), 50);
+        let active: Vec<u64> = panes_of.iter().map(|p| p.active_tab.0).collect();
+        let tree = tree_of(vec![workspace(1, root, panes_of, 1)]);
+        let mut panes = Panes::open("panes-fifty", &tree, active[0], cx);
+        assert_eq!(panes.views(cx), active);
+        let attached: Vec<u64> = panes
+            .news()
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Attach { tab, .. } => Some(*tab),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attached.len(), 8);
+        assert!(attached.iter().all(|tab| active.contains(tab)));
+
+        cx.simulate_window_resize(panes.window, size(px(800.), px(500.)));
+        panes.draw(cx);
+        let news = panes.news();
+        let mut resized: Vec<u64> = news
+            .iter()
+            .filter_map(|message| match message {
+                ClientMessage::Resize { tab, .. } => Some(*tab),
+                _ => None,
+            })
+            .collect();
+        resized.sort();
+        let mut expected = active.clone();
+        expected.sort();
+        assert_eq!(resized, expected, "{news:?}");
+        assert_eq!(news.len(), 8, "{news:?}");
+    }
+
+    #[gpui_kit::test]
+    fn clicks_send_actions_and_change_nothing_until_the_tree_comes(cx: &mut TestAppContext) {
+        let tree = three_panes();
+        let mut panes = Panes::open("panes-clicks", &tree, VIM, cx);
+        panes.news();
+        let zsh = center(panes.bounds("tab-11", cx));
+        click(panes.window, zsh, cx);
+        click(panes.window, zsh, cx);
+        panes.draw(cx);
+        assert_eq!(
+            asked(&panes.news()),
+            [
+                request("tab.select", "tab", ZSH),
+                request("tab.select", "tab", ZSH)
+            ]
+        );
+        assert_eq!(panes.views(cx), [VIM, B_TAB, C_TAB]);
+        assert_eq!(panes.focus(cx), "tab 12");
+        let theme = Config::default().theme;
+        let vim = panes.bounds("tab-12", cx);
+        let (quads, scale) = quads(panes.window, cx);
+        let active: Background = hsla(theme.tab_active).into();
+        assert!(
+            quads
+                .iter()
+                .any(|quad| quad.bounds == vim.scale(scale) && quad.background == active)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn gisd_going_away_stops_every_view_and_later_input_sends_nothing(cx: &mut TestAppContext) {
+        let panes = Panes::open("panes-gone", &three_panes(), VIM, cx);
+        let (b, zsh) = (
+            center(panes.bounds("pane-20", cx)),
+            center(panes.bounds("tab-11", cx)),
+        );
+        panes.daemon.close();
+        let root = panes.root.clone();
+        let started = Instant::now();
+        run_until(panes.window, cx, "the closed connection named", |cx| {
+            root.read_with(cx, |root, _| {
+                root.message.is_some() && root.drawn.text().contains("gisd closed the connection")
+            })
+        });
+        assert_eq!(panes.views(cx), Vec::<u64>::new());
+        let workspace_panes = root.read_with(cx, |root, cx| {
+            let workspace = root.connection.as_ref().unwrap().workspace.read(cx);
+            workspace.panes().len()
+        });
+        assert_eq!(workspace_panes, 0);
+        let last_id = |cx: &TestAppContext| {
+            root.read_with(cx, |root, _| {
+                root.connection.as_ref().unwrap().link.sent.borrow().last_id
+            })
+        };
+        let before = last_id(cx);
+        cx.simulate_keystrokes(panes.window, "cmd-t x cmd-k z");
+        click(panes.window, zsh, cx);
+        click(panes.window, b, cx);
+        panes.draw(cx);
+        assert_eq!(last_id(cx), before);
+        assert!(started.elapsed() < WRITE_TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(panes.focus(cx), "root");
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_window_detaches_each_tab_once_then_ends_the_connection(cx: &mut TestAppContext) {
+        let mut panes = Panes::open("panes-close", &three_panes(), VIM, cx);
+        panes.news();
+        drop(panes.root);
+        cx.update_window(panes.window, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(panes.daemon.end_of_file_within(DEADLINE), "no end of file");
+        let after: Vec<ClientMessage> = panes.daemon.received()[panes.seen..]
+            .iter()
+            .filter_map(|received| match received {
+                Received::Message(message) => Some(message.clone()),
+                Received::Frame(_) => None,
+            })
+            .collect();
+        assert_eq!(by_tab(after), [detach(VIM), detach(B_TAB), detach(C_TAB)]);
     }
 }

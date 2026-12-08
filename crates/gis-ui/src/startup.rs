@@ -112,10 +112,10 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::{copy_key, open_app_window, terminal_tab};
-    use crate::fake_daemon::{FakeDaemon, Received, empty_tree};
+    use crate::fake_daemon::{FakeDaemon, Received, empty_tree, tree_on};
     use crate::reader::read_daemon;
     use crate::root_view::RootView;
-    use crate::terminal_view::tests::{draw, run_until, window_size};
+    use crate::terminal_view::tests::{draw, pane_window_size, run_until};
 
     /// A `RootView` with `config` on tab 3 of `daemon`, in a window from
     /// `open_app_window` sized for 80 by 24 cells of the default font, drawn
@@ -131,7 +131,7 @@ pub(crate) mod tests {
         let writer = client.try_clone().unwrap();
         let test_writer = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
-        let size = window_size(80, 24, cx);
+        let size = pane_window_size(80, 24, cx);
         let opening = cx.update(|cx| {
             open_app_window(Some(size), cx, move |_, cx| {
                 cx.new(|cx| RootView::new(config, writer, TabId(3), inbox, cx))
@@ -183,7 +183,7 @@ pub(crate) mod tests {
     fn criterion_8_the_apps_window_gives_tab_shift_tab_and_the_copy_key_to_the_terminal(
         cx: &mut TestAppContext,
     ) {
-        let daemon = FakeDaemon::start("startup-app-keys", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("startup-app-keys", tree_on(3), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         cx.update_window(window, |_, window, cx| {
             let terminal = root.read(cx).terminal().unwrap().clone();
@@ -215,7 +215,7 @@ pub(crate) mod tests {
     /// hotkey listener saw `cmd-c`, which ended the chord.
     #[gpui_kit::test]
     fn keys_and_chords_in_the_apps_window_work_as_in_a_bare_window(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("startup-app-chords", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("startup-app-chords", tree_on(3), json!({}));
         let (window, _, client) = app_window(&daemon, Config::default(), cx);
         cx.simulate_keystrokes(window, "cmd-k x cmd-c a cmd-k cmd-c z cmd-k z");
         cx.simulate_keystrokes(window, "e c h o space h i enter ctrl-c");
@@ -238,7 +238,7 @@ pub(crate) mod tests {
     /// mode, a Kitty sequence once the shell asks for one.
     #[gpui_kit::test]
     fn shift_tab_in_the_apps_window_follows_the_terminals_modes(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("startup-app-modes", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("startup-app-modes", tree_on(3), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         daemon.send_screen(3, b"$ ");
         let output = |bytes: &[u8], row: &str, cx: &mut TestAppContext| {
@@ -265,7 +265,7 @@ pub(crate) mod tests {
     /// app's window.
     #[gpui_kit::test]
     fn the_input_method_composes_and_commits_in_the_apps_window(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("startup-app-compose", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("startup-app-compose", tree_on(3), json!({}));
         let (window, root, client) = app_window(&daemon, Config::default(), cx);
         let input_method = |input: &dyn Fn(&mut TestInput, &mut gpui_kit::App),
                             cx: &mut TestAppContext| {
@@ -300,7 +300,7 @@ pub(crate) mod tests {
     /// many windows open; a window that shows an error opens the same way.
     #[gpui_kit::test]
     fn a_second_window_binds_nothing_again(cx: &mut TestAppContext) {
-        let daemon = FakeDaemon::start("startup-app-twice", empty_tree(), json!({}));
+        let daemon = FakeDaemon::start("startup-app-twice", tree_on(3), json!({}));
         app_window(&daemon, Config::default(), cx);
         let bindings =
             |cx: &mut TestAppContext| cx.update(|cx| cx.key_bindings().borrow().bindings().len());
