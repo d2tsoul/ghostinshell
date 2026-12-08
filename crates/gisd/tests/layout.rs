@@ -27,6 +27,11 @@ const DEADLINE: Duration = Duration::from_secs(150);
 /// Room for a slow runner wherever a criterion names no time.
 const WAIT: Duration = Duration::from_secs(10);
 
+/// How long criterion 5's tab may take to print past 100000: under 0.86 s
+/// for the whole test on GitHub's runner, 0.19 s on a Mac alone and 2.5 s
+/// beside one busy loop per core.
+const PRINTED_WITHIN: Duration = Duration::from_secs(15);
+
 /// What criteria 3 and 5 allow for shells to be gone after a close.
 const GONE_WITHIN: Duration = Duration::from_secs(2);
 
@@ -370,20 +375,26 @@ impl Conn {
         }
     }
 
-    /// Reads this client's frames until each tab has shown `text`.
-    fn wait_for_text(&self, tabs: &[u64], text: &str) {
-        let deadline = Instant::now() + WAIT;
-        let mut tails: HashMap<u64, Vec<u8>> = tabs.iter().map(|&tab| (tab, Vec::new())).collect();
-        while !tails
-            .values()
-            .all(|tail| String::from_utf8_lossy(tail).contains(text))
-        {
+    /// Feeds everything that comes for `tab` to a copy of its screen, kept as
+    /// the app keeps it, until the copy shows a number of at least `least`.
+    /// A `screen`, sent in place of the output a lagging client missed,
+    /// starts the copy anew.
+    fn wait_for_number(&self, tab: u64, least: u64) {
+        let deadline = Instant::now() + PRINTED_WITHIN;
+        let mut mirror = gis_term::Terminal::new(80, 24, 0).unwrap();
+        let shows = |mirror: &gis_term::Terminal| {
+            String::from_utf8_lossy(&mirror.screen_bytes().unwrap())
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|number| number.parse::<u64>().is_ok_and(|n| n >= least))
+        };
+        while !shows(&mirror) {
             let left = deadline.saturating_duration_since(Instant::now());
-            if let Incoming::Frame(frame) = self.next(left, text)
-                && let Some(tail) = tails.get_mut(&frame.tab)
-            {
-                tail.drain(..tail.len().saturating_sub(64));
-                tail.extend(frame.bytes);
+            match self.next(left, &format!("a number of at least {least}")) {
+                Incoming::Message(DaemonMessage::Screen { tab: of }) if of == tab => {
+                    mirror = gis_term::Terminal::new(80, 24, 0).unwrap();
+                }
+                Incoming::Frame(frame) if frame.tab == tab => mirror.write(&frame.bytes),
+                _ => {}
             }
         }
     }
@@ -570,7 +581,7 @@ fn criterion_5_closing_a_workspace_ends_its_shells_past_a_client_that_reads_noth
     stuck.attach(printing);
     control.attach(printing);
     fs::write(gisd.file("print"), "").unwrap();
-    control.wait_for_text(&[printing], "\n100000\r");
+    control.wait_for_number(printing, 100000);
 
     let mut closer = gisd.connect();
     let closed = Instant::now();
