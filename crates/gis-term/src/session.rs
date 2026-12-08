@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -29,6 +29,20 @@ pub struct Session {
     /// Dropped to stop the reader, which polls the other end.
     stop: Option<UnixStream>,
     pid: u32,
+    subscribers: Arc<Mutex<Subscribers>>,
+}
+
+/// How many output chunks, each at most 64 KB, a subscriber's queue holds
+/// before the subscriber is dropped: at most 4 MB.
+const QUEUE: usize = 64;
+
+/// The queues of everyone subscribed to a session's output.
+#[derive(Default)]
+struct Subscribers {
+    next: u64,
+    senders: Vec<(u64, SyncSender<SessionEvent>)>,
+    /// Set when the reader has ended: the exit status, if the program was reaped.
+    ended: Option<Option<u32>>,
 }
 
 impl Session {
@@ -55,14 +69,16 @@ impl Session {
         let pty = Arc::new(Mutex::new(pty));
         let terminal = Arc::new(Mutex::new(terminal));
         let (events, receiver) = channel();
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let reader = {
-            let pty = Arc::clone(&pty);
-            let terminal = Arc::clone(&terminal);
+            let shared = Shared {
+                terminal: Arc::clone(&terminal),
+                pty: Arc::clone(&pty),
+                subscribers: Arc::clone(&subscribers),
+            };
             thread::Builder::new()
                 .name(format!("gis-term-reader-{pid}"))
-                .spawn(move || {
-                    read_until_exit(output, master, &stopped, pid, &terminal, &pty, &events)
-                })?
+                .spawn(move || read_until_exit(output, master, &stopped, pid, &shared, &events))?
         };
         let session = Self {
             pty,
@@ -71,12 +87,47 @@ impl Session {
             reader: Some(reader),
             stop: Some(stop),
             pid,
+            subscribers,
         };
         Ok((session, receiver))
     }
 
     pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
         lock(&self.input.0).write_all(bytes)
+    }
+
+    /// The PTY's input, for a writer that must not keep the session alive
+    /// while a program that reads nothing holds its write.
+    pub fn input(&self) -> impl Write + Send + use<> {
+        self.input.clone()
+    }
+
+    /// The visible screen as bytes and a queue of every later `Output`,
+    /// then `Exited`: taken under the terminal's lock, so the queue starts
+    /// exactly where the screen ends. A subscriber whose queue is full is
+    /// dropped and its queue hangs up; it subscribes again for a new screen.
+    /// Fails once the reader has ended without reaping the program.
+    pub fn subscribe(&self) -> io::Result<(u64, Vec<u8>, Receiver<SessionEvent>)> {
+        let terminal = lock(&self.terminal);
+        let screen = terminal.screen_bytes().map_err(io::Error::other)?;
+        let (sender, events) = sync_channel(QUEUE);
+        let mut subscribers = lock(&self.subscribers);
+        subscribers.next += 1;
+        let id = subscribers.next;
+        match subscribers.ended {
+            None => subscribers.senders.push((id, sender)),
+            Some(Some(status)) => {
+                let _ = sender.try_send(SessionEvent::Exited(status));
+            }
+            Some(None) => return Err(io::Error::other("the program ended unreaped")),
+        }
+        Ok((id, screen, events))
+    }
+
+    pub fn unsubscribe(&self, id: u64) {
+        lock(&self.subscribers)
+            .senders
+            .retain(|(each, _)| *each != id);
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
@@ -143,15 +194,21 @@ impl Write for PtyInput {
     }
 }
 
-/// Reads `output` into the terminal until it ends or `stop`'s other end is
-/// dropped, then reaps the child.
+/// What the reader thread shares with its `Session`.
+struct Shared {
+    terminal: Arc<Mutex<Terminal>>,
+    pty: Arc<Mutex<Pty>>,
+    subscribers: Arc<Mutex<Subscribers>>,
+}
+
+/// Reads `output` into the terminal and to every subscriber until it ends
+/// or `stop`'s other end is dropped, then reaps the child.
 fn read_until_exit(
     mut output: Box<dyn Read + Send>,
     master: RawFd,
     stop: &UnixStream,
     pid: u32,
-    terminal: &Mutex<Terminal>,
-    pty: &Mutex<Pty>,
+    shared: &Shared,
     events: &Sender<SessionEvent>,
 ) {
     let mut buffer = vec![0; 65_536];
@@ -173,15 +230,32 @@ fn read_until_exit(
         match output.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
-                lock(terminal).write(&buffer[..n]);
-                let _ = events.send(SessionEvent::Output(buffer[..n].to_vec()));
+                let bytes = &buffer[..n];
+                let mut terminal = lock(&shared.terminal);
+                terminal.write(bytes);
+                lock(&shared.subscribers).senders.retain(|(_, sender)| {
+                    sender
+                        .try_send(SessionEvent::Output(bytes.to_vec()))
+                        .is_ok()
+                });
+                drop(terminal);
+                let _ = events.send(SessionEvent::Output(bytes.to_vec()));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
     pty::wait_for_exit(pid);
-    if let Ok(status) = lock(pty).reap() {
+    let status = lock(&shared.pty).reap().ok();
+    let mut subscribers = lock(&shared.subscribers);
+    subscribers.ended = Some(status);
+    for (_, sender) in subscribers.senders.drain(..) {
+        if let Some(status) = status {
+            let _ = sender.try_send(SessionEvent::Exited(status));
+        }
+    }
+    drop(subscribers);
+    if let Some(status) = status {
         let _ = events.send(SessionEvent::Exited(status));
     }
 }
@@ -439,6 +513,60 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
 
         close_within_2_seconds(session, &events);
+    }
+
+    #[test]
+    fn a_subscriber_gets_the_screen_then_the_output_after_it() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"echo $((20+1))-before\r").unwrap();
+        read_until_contains(&events, "21-before");
+        let (_, screen, subscribed) = session.subscribe().unwrap();
+        assert!(String::from_utf8_lossy(&screen).contains("21-before"));
+
+        session.write_input(b"echo $((20+2))-after\r").unwrap();
+        let after = read_until_contains(&subscribed, "22-after");
+        assert!(!after.contains("21-before"), "{after:?}");
+    }
+
+    #[test]
+    fn a_full_subscriber_is_dropped_and_the_shell_runs_on() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        let (_, _, stalled) = session.subscribe().unwrap();
+        session
+            .write_input(b"yes 0123456789012345678901234567890123456789012345678 | head -c 8388608; echo $((40+4))-done\r")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut tail = Vec::new();
+        while !String::from_utf8_lossy(&tail).contains("44-done") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match events.recv_timeout(left) {
+                Ok(SessionEvent::Output(bytes)) => tail.extend(bytes),
+                other => panic!("no 44-done within 30 s: {other:?}"),
+            }
+            tail.drain(..tail.len().saturating_sub(64));
+        }
+
+        let queued = stalled.try_iter().count();
+        assert!(queued <= super::QUEUE, "{queued} chunks queued");
+        assert_eq!(stalled.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn a_subscriber_after_the_exit_gets_the_status() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"exit 4\r").unwrap();
+        while let Ok(event) = events.recv_timeout(Duration::from_secs(5)) {
+            if let SessionEvent::Exited(status) = event {
+                assert_eq!(status, 4);
+                break;
+            }
+        }
+        let (_, _, subscribed) = session.subscribe().unwrap();
+        assert_eq!(subscribed.try_recv(), Ok(SessionEvent::Exited(4)));
+        assert_eq!(subscribed.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     /// Kills a process the shell left behind when the test ends.

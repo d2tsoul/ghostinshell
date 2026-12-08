@@ -1,13 +1,17 @@
 use std::io::{self, BufReader};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 use std::thread;
 
-use gis_proto::{
-    ClientMessage, DaemonMessage, Incoming, Outcome, PROTOCOL_VERSION, read_incoming, write_message,
-};
+use gis_proto::{ClientMessage, DaemonMessage, Incoming, Outcome, PROTOCOL_VERSION, read_incoming};
 
 use crate::daemon::Daemon;
+
+#[path = "attach.rs"]
+mod attach;
+
+use attach::Connection;
 
 /// Accepts connections forever, one thread each, all sharing one `Daemon`.
 pub fn run(listener: UnixListener, daemon: Arc<Daemon>) {
@@ -26,26 +30,58 @@ pub fn run(listener: UnixListener, daemon: Arc<Daemon>) {
     }
 }
 
-/// Reads until the client leaves or sends what does not parse; either closes the connection.
+/// Serves the client until it leaves or sends what does not parse, then
+/// shuts the socket, which ends a write still waiting on the client, and
+/// detaches every tab.
 fn serve(stream: &UnixStream, daemon: &Daemon) -> io::Result<()> {
+    let mut connection = Connection::new(stream.try_clone()?);
+    let served = read_until_closed(stream, &mut connection, daemon);
+    let _ = stream.shutdown(Shutdown::Both);
+    drop(connection);
+    served
+}
+
+fn read_until_closed(
+    stream: &UnixStream,
+    connection: &mut Connection,
+    daemon: &Daemon,
+) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     while let Some(incoming) = read_incoming::<ClientMessage>(&mut reader)? {
-        match incoming {
-            Incoming::Message(ClientMessage::Hello { .. }) => {
-                write_message(&mut &*stream, &hello())?;
+        let message = match incoming {
+            Incoming::Message(message) => message,
+            Incoming::Frame(frame) => {
+                connection.input(daemon, frame.tab, frame.bytes)?;
+                continue;
             }
-            Incoming::Message(ClientMessage::Request { id, action, args }) => {
+        };
+        match message {
+            ClientMessage::Hello { .. } => connection.reply(&hello())?,
+            ClientMessage::Request { id, action, args } => {
                 let outcome = match daemon.request(&action, &args) {
                     Ok(ok) => Outcome::Ok(ok),
                     Err(error) => Outcome::Error(error),
                 };
-                write_message(&mut &*stream, &DaemonMessage::Result { id, outcome })?;
+                connection.reply(&DaemonMessage::Result { id, outcome })?;
             }
-            Incoming::Message(ClientMessage::GetTree { id }) => {
+            ClientMessage::GetTree { id } => {
                 let outcome = Outcome::Ok(daemon.tree());
-                write_message(&mut &*stream, &DaemonMessage::Result { id, outcome })?;
+                connection.reply(&DaemonMessage::Result { id, outcome })?;
             }
-            Incoming::Message(_) | Incoming::Frame(_) => {}
+            ClientMessage::Attach { tab, cols, rows } => {
+                connection.attach(daemon, tab, cols, rows)?;
+            }
+            ClientMessage::Detach { tab } => connection.detach(daemon, tab)?,
+            ClientMessage::Resize { tab, cols, rows } => {
+                connection.resize(daemon, tab, cols, rows)?;
+            }
+            ClientMessage::Rows {
+                id,
+                tab,
+                from,
+                count,
+            } => connection.rows(daemon, id, tab, from, count)?,
+            ClientMessage::Subscribe => {}
         }
     }
     Ok(())
