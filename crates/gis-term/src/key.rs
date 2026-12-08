@@ -303,7 +303,13 @@ mod tests {
             shift: true,
             ..press("tab")
         };
-        let cases: [(KeyPress, &[u8]); 5] = [
+        let ctrl_alt_x = KeyPress {
+            ctrl: true,
+            alt: true,
+            ..press("x")
+        };
+        let cases: [(KeyPress, &[u8]); 6] = [
+            (ctrl_alt_x, b"\x1b\x18"),
             (shift_a, b"A"),
             (shift_up, b"\x1b[1;2A"),
             (alt_left, b"\x1b[1;3D"),

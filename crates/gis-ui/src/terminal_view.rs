@@ -9,7 +9,7 @@ use gis_proto::{Client, ClientMessage, Frame};
 use gis_term::{KeyEncoder, KeyPress, Terminal};
 use gpui_kit::{
     Bounds, Context, EntityInputHandler, FocusHandle, Font, IntoElement, KeyDownEvent, Pixels,
-    Point, Render, UTF16Selection, Window, div, font, point, prelude::*, px,
+    Point, Render, SharedString, UTF16Selection, Window, div, font, point, prelude::*, px,
 };
 
 use crate::terminal_element::{PaintBuffers, TerminalElement, cell_size};
@@ -54,7 +54,7 @@ pub struct TerminalView {
     input: Frame,
     /// What the input method is composing, drawn at the cursor and sent
     /// only once committed; empty when it composes nothing.
-    marked: String,
+    marked: SharedString,
 }
 
 impl TerminalView {
@@ -82,7 +82,7 @@ impl TerminalView {
                 tab: tab.0,
                 bytes: Vec::new(),
             },
-            marked: String::new(),
+            marked: SharedString::default(),
         })
     }
 
@@ -179,7 +179,7 @@ impl TerminalView {
         self.focus.as_ref()
     }
 
-    pub(crate) fn marked(&self) -> &str {
+    pub(crate) fn marked(&self) -> &SharedString {
         &self.marked
     }
 
@@ -192,7 +192,7 @@ impl TerminalView {
     /// It leaves alone: every key while text is marked, which the input
     /// method owns; `cmd` and `fn` keys, which are the app's; option with a
     /// character key, which types what the layout gives it through the input
-    /// method; and a key that encodes to nothing, whose text, if any, the
+    /// method, unless with `ctrl`; and a key that encodes to nothing, whose text, if any, the
     /// input method then commits.
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
@@ -205,7 +205,7 @@ impl TerminalView {
         if !self.marked.is_empty()
             || mods.platform
             || mods.function
-            || (mods.alt && keystroke.key.chars().nth(1).is_none())
+            || (mods.alt && !mods.control && keystroke.key.chars().nth(1).is_none())
         {
             return;
         }
@@ -334,7 +334,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked.clear();
+        self.marked = SharedString::default();
         self.commit(text);
         cx.notify();
     }
@@ -349,8 +349,7 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked.clear();
-        self.marked.push_str(text);
+        self.marked = SharedString::from(text.to_owned());
         cx.notify();
     }
 
@@ -685,10 +684,10 @@ pub(crate) mod tests {
         let (window, client) = bare_view(&daemon, cx);
         cx.simulate_keystrokes(
             window.into(),
-            "cmd-c cmd-v fn-a alt-e shift alt control f5 shift-up alt-left shift-a",
+            "cmd-c cmd-v fn-a alt-e shift alt control f5 shift-up alt-left ctrl-alt-x shift-a",
         );
         let inputs = inputs(&received_by_now(&daemon, &client));
-        let expected: [&[u8]; 4] = [b"\x1b[15~", b"\x1b[1;2A", b"\x1b[1;3D", b"A"];
+        let expected: [&[u8]; 5] = [b"\x1b[15~", b"\x1b[1;2A", b"\x1b[1;3D", b"\x1b\x18", b"A"];
         assert_eq!(inputs, expected);
     }
 

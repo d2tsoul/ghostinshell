@@ -28,7 +28,9 @@ pub struct PaintBuffers {
     cell_height: Pixels,
     quads: Vec<(Bounds<Pixels>, Hsla)>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
-    marked: Option<(Point<Pixels>, ShapedLine)>,
+    /// The marked text's background, painted over the grid's text, and
+    /// the marked text on it.
+    marked: Option<(Bounds<Pixels>, ShapedLine)>,
 }
 
 impl TerminalElement {
@@ -172,17 +174,11 @@ impl Element for TerminalElement {
                 }),
                 strikethrough: None,
             };
-            let line = window.text_system().shape_line(
-                SharedString::from(view.marked().to_owned()),
-                font_size,
-                &[run],
-                None,
-            );
-            buffers.quads.push((
-                Bounds::new(origin, size(line.width, cell.height)),
-                buffers.background,
-            ));
-            (origin, line)
+            let line =
+                window
+                    .text_system()
+                    .shape_line(view.marked().clone(), font_size, &[run], None);
+            (Bounds::new(origin, size(line.width, cell.height)), line)
         });
         buffers
     }
@@ -208,10 +204,21 @@ impl Element for TerminalElement {
         for (quad, colour) in &buffers.quads {
             window.paint_quad(fill(*quad, *colour));
         }
-        for (origin, line) in buffers.lines.iter().chain(&buffers.marked) {
+        for (origin, line) in &buffers.lines {
             // A glyph that cannot be drawn is left out; the rest of the line still is.
             let _ = line.paint(
                 *origin,
+                buffers.cell_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some((under, line)) = &buffers.marked {
+            window.paint_quad(fill(*under, buffers.background));
+            let _ = line.paint(
+                under.origin,
                 buffers.cell_height,
                 TextAlign::Left,
                 None,
