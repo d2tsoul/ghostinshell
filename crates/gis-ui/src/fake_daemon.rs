@@ -1,7 +1,8 @@
 //! A stand-in for `gisd` in view tests: one connection on a socket in a
 //! temporary folder of its own. It answers `hello`, `get-tree` and
-//! `subscribe` with its tree and every `request` with its `ok`, records all
-//! it reads, and sends what a test gives it. Dropping it ends its thread and
+//! `subscribe` with its tree and every `request` with its `ok`, and `rows`
+//! from the terminal a test gives it, records all it reads, and sends what a
+//! test gives it. Dropping it ends its thread and
 //! removes the folder.
 
 use std::io::{self, BufReader, Write};
@@ -16,6 +17,7 @@ use gis_proto::{
     Client, ClientMessage, DaemonMessage, Frame, Incoming, Outcome, PROTOCOL_VERSION,
     read_incoming, write_message,
 };
+use gis_term::Terminal;
 use serde_json::{Value, json};
 
 /// How long a test waits for the app, with room for a slow runner.
@@ -40,6 +42,9 @@ struct Shared {
     /// The connection, once a client is accepted; written under this lock
     /// so a message and its frame stay together.
     stream: Mutex<Option<UnixStream>>,
+    /// The terminal `rows` is answered from; with none, `rows` is never
+    /// answered.
+    scrollback: Mutex<Option<Terminal>>,
     seen: Mutex<Seen>,
     changed: Condvar,
 }
@@ -64,6 +69,7 @@ impl FakeDaemon {
             tree,
             ok,
             stream: Mutex::new(None),
+            scrollback: Mutex::new(None),
             seen: Mutex::new(Seen::default()),
             changed: Condvar::new(),
         });
@@ -143,6 +149,12 @@ impl FakeDaemon {
             tab,
             bytes: bytes.to_vec(),
         });
+    }
+
+    /// Answers each `rows` from now on from `terminal`'s scrollback, as
+    /// `gisd` does.
+    pub fn serve_rows(&self, terminal: Terminal) {
+        *lock(&self.shared.scrollback) = Some(terminal);
     }
 
     /// Closes the connection, as a `gisd` that goes away does.
@@ -227,6 +239,34 @@ impl Shared {
             ),
             ClientMessage::Subscribe => {
                 write_message(stream, &json!({"type": "tree", "tree": self.tree}))
+            }
+            &ClientMessage::Rows {
+                id,
+                tab,
+                from,
+                count,
+            } => {
+                let scrollback = lock(&self.scrollback);
+                let Some(terminal) = scrollback.as_ref() else {
+                    return Ok(());
+                };
+                let history = terminal.history_len().unwrap();
+                let start = usize::try_from(from).unwrap_or(usize::MAX);
+                let count = usize::try_from(count)
+                    .unwrap_or(usize::MAX)
+                    .min(history.saturating_sub(start));
+                let bytes = terminal.history_rows(start, count).unwrap();
+                write_message(
+                    stream,
+                    &DaemonMessage::Rows {
+                        id,
+                        tab,
+                        from,
+                        count: count as u64,
+                        history: history as u64,
+                    },
+                )?;
+                Frame { tab, bytes }.write_to(stream)
             }
             _ => Ok(()),
         })

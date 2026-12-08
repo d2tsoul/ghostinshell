@@ -285,6 +285,39 @@ impl Conn {
         }
     }
 
+    /// Sends `rows` with a new id and returns its answer's `count`,
+    /// `history` and frame.
+    fn rows(&mut self, tab: u64, from: u64, count: u64) -> (u64, u64, Vec<u8>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(ClientMessage::Rows {
+            id,
+            tab,
+            from,
+            count,
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Incoming::Message(DaemonMessage::Rows {
+                id: got,
+                tab: of,
+                from: at,
+                count,
+                history,
+            }) = self.next(left, "rows")
+                && got == id
+            {
+                assert_eq!((of, at), (tab, from));
+                let Incoming::Frame(frame) = self.next(WAIT, "the rows' frame") else {
+                    panic!("rows is not followed by a frame")
+                };
+                assert_eq!(frame.tab, tab);
+                return (count, history, frame.bytes);
+            }
+        }
+    }
+
     /// Reads the tab's output frames until their text holds `needle`.
     fn output_until(&self, tab: u64, needle: &str) -> String {
         let deadline = Instant::now() + WAIT;
@@ -617,33 +650,8 @@ fn rows_gives_scrollback_and_stops_at_its_end() {
     let (mut conn, tab) = tab_after_seq(&mut gisd);
 
     let mut rows = |from, count| {
-        let id = conn.next_id;
-        conn.next_id += 1;
-        conn.send(ClientMessage::Rows {
-            id,
-            tab,
-            from,
-            count,
-        });
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if let Incoming::Message(DaemonMessage::Rows {
-                id: got,
-                tab: of,
-                from: at,
-                count,
-            }) = conn.next(left, "rows")
-                && got == id
-            {
-                assert_eq!((of, at), (tab, from));
-                let Incoming::Frame(frame) = conn.next(WAIT, "the rows' frame") else {
-                    panic!("rows is not followed by a frame")
-                };
-                assert_eq!(frame.tab, tab);
-                return (count, lines(&frame.bytes));
-            }
-        }
+        let (count, _, bytes) = conn.rows(tab, from, count);
+        (count, lines(&bytes))
     };
 
     let (count, first) = rows(0, 10);
@@ -659,6 +667,25 @@ fn rows_gives_scrollback_and_stops_at_its_end() {
     assert!(held > 150, "{held} rows of scrollback");
     let (count, _) = rows(held - 3, 10);
     assert_eq!(count, 3);
+}
+
+#[test]
+fn criterion_1_a_count_of_0_gives_history_and_an_empty_frame() {
+    let mut gisd = Gisd::start("rows-history");
+    let (mut conn, tab) = tab_after_seq(&mut gisd);
+
+    let (count, history, bytes) = conn.rows(tab, 0, 0);
+    assert_eq!(count, 0);
+    assert!(history > 150, "{history} rows of scrollback");
+    assert!(bytes.is_empty(), "{bytes:?}");
+
+    let (count, at_end, bytes) = conn.rows(tab, history, 10);
+    assert_eq!((count, at_end), (0, history));
+    assert!(bytes.is_empty(), "{bytes:?}");
+
+    let (count, _, bytes) = conn.rows(tab, u64::MAX, u64::MAX);
+    assert_eq!(count, 0);
+    assert!(bytes.is_empty(), "{bytes:?}");
 }
 
 #[test]

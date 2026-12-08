@@ -20,6 +20,10 @@ type Writer = Arc<Mutex<UnixStream>>;
 /// client once it is detached.
 type Subscription = Arc<Mutex<Option<u64>>>;
 
+/// The most columns and rows a tab is sized to, and the most rows one `rows`
+/// answer holds: what the app's mirror takes. *First value.*
+const MAX_CELLS: u16 = 1000;
+
 /// What one connection is attached to. Dropping it detaches every tab.
 pub struct Connection {
     writer: Writer,
@@ -59,7 +63,7 @@ impl Connection {
         };
         self.detach_quietly(tab);
         // A program that has ended has no PTY to size; it still has a screen.
-        let _ = session.resize(cols, rows);
+        let _ = session.resize(cells(cols), cells(rows));
         let subscribed = session.subscribe();
         let session = Arc::downgrade(&session);
         let Ok((id, screen, events, status)) = subscribed else {
@@ -98,15 +102,16 @@ impl Connection {
     pub fn resize(&self, daemon: &Daemon, tab: u64, cols: u16, rows: u16) -> io::Result<()> {
         match daemon.session(TabId(tab)) {
             Some(session) => {
-                let _ = session.resize(cols, rows);
+                let _ = session.resize(cells(cols), cells(rows));
                 Ok(())
             }
             None => self.gone(tab),
         }
     }
 
-    /// Answers with the scrollback rows `from..from + count` that exist, row
-    /// 0 the oldest, and their number as `count`. The session is let go
+    /// Answers with the scrollback rows `from..from + count` that exist, at
+    /// most `MAX_CELLS` of them, row 0 the oldest; their number as `count`;
+    /// and the rows of scrollback held as `history`. The session is let go
     /// before the answer is written to the client, which may not be reading.
     pub fn rows(
         &self,
@@ -126,12 +131,13 @@ impl Connection {
                 let from = usize::try_from(from).unwrap_or(usize::MAX);
                 let count = usize::try_from(count)
                     .unwrap_or(usize::MAX)
+                    .min(usize::from(MAX_CELLS))
                     .min(held.saturating_sub(from));
-                Ok((count, terminal.history_rows(from, count)?))
+                Ok((held, count, terminal.history_rows(from, count)?))
             })
         };
         drop(session);
-        let (count, bytes) = match read {
+        let (history, count, bytes) = match read {
             Ok(read) => read,
             Err(err) => {
                 let outcome = Outcome::Error(format!("cannot read rows of tab {tab}: {err:?}"));
@@ -139,14 +145,14 @@ impl Connection {
             }
         };
         let mut stream = lock(&self.writer);
-        let count = count as u64;
         write_message(
             &mut *stream,
             &DaemonMessage::Rows {
                 id,
                 tab,
                 from,
-                count,
+                count: count as u64,
+                history: history as u64,
             },
         )?;
         Frame { tab, bytes }.write_to(&mut *stream)
@@ -292,6 +298,11 @@ enum Again {
     /// The session is gone, or ended unreaped.
     Ended,
     Detached,
+}
+
+/// `size` held to 1 to `MAX_CELLS`.
+fn cells(size: u16) -> u16 {
+    size.clamp(1, MAX_CELLS)
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

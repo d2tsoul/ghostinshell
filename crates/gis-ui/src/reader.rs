@@ -26,6 +26,7 @@ pub enum FromDaemon {
         tab: u64,
         from: u64,
         count: u64,
+        history: u64,
         bytes: Vec<u8>,
     },
     Output(Frame),
@@ -134,12 +135,14 @@ impl Reader {
                     tab,
                     from,
                     count,
+                    history,
                 }))) => match self.frame_of(tab) {
                     Ok(bytes) => FromDaemon::Rows {
                         id,
                         tab,
                         from,
                         count,
+                        history,
                         bytes,
                     },
                     Err(why) => return why,
