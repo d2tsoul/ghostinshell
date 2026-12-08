@@ -1,4 +1,4 @@
-.PHONY: check app
+.PHONY: check app soak
 
 APP := target/Ghostinshell.app
 
@@ -13,3 +13,6 @@ app:
 	mkdir -p $(APP)/Contents/MacOS
 	cp crates/ghostinshell/macos/Info.plist $(APP)/Contents/Info.plist
 	cp target/release/ghostinshell target/release/gisd target/release/gis $(APP)/Contents/MacOS/
+
+soak: app
+	cargo test -p gisd --test soak -- --ignored --nocapture
