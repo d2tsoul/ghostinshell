@@ -18,8 +18,7 @@ use gis_config::SocketAccess;
 /// How many parents of a peer `panes` reads, looking for a terminal tab's shell.
 const MAX_PARENTS: usize = 64;
 
-/// The process at the other end of a connection, as the kernel recorded it
-/// when it connected.
+/// The process at the other end of a connection, as the kernel has it.
 #[derive(Clone, Copy, Debug)]
 pub struct Peer {
     pub pid: i32,
@@ -95,7 +94,9 @@ fn reaches_a_shell(pid: i32, shells: &[u32], parent: impl Fn(i32) -> io::Result<
     is_shell(pid)
 }
 
-/// The pid of the process that connected `stream`.
+/// The pid of the last process to use the peer's end of `stream`: before
+/// the peer sends anything, the one that connected, unless it handed the
+/// socket on.
 fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
     let mut pid: libc::pid_t = 0;
     let mut len = mem::size_of::<libc::pid_t>() as libc::socklen_t;
