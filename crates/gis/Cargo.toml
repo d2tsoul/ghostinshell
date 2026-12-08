@@ -8,3 +8,5 @@ publish.workspace = true
 [dependencies]
 gis-proto = { path = "../gis-proto" }
 clap = { workspace = true, features = ["derive"] }
+gis-core = { path = "../gis-core" }
+serde_json.workspace = true
