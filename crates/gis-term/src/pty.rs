@@ -56,6 +56,13 @@ impl Pty {
         self.pid
     }
 
+    /// The leader of the terminal's foreground process group: the shell at
+    /// its prompt, else the job it is running.
+    pub fn foreground_pid(&self) -> Option<u32> {
+        let pid = self.master.process_group_leader()?;
+        u32::try_from(pid).ok()
+    }
+
     /// The master's descriptor, for `poll`; valid while this `Pty` lives.
     pub fn master_fd(&self) -> io::Result<RawFd> {
         self.master
