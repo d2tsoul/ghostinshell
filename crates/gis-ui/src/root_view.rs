@@ -1369,41 +1369,26 @@ mod tests {
         ClientMessage::Detach { tab }
     }
 
-    /// Sorted by tab, then kind, so that the order views are made and
-    /// dropped in does not matter.
+    /// Grouped by tab, each tab's messages in the order they were sent, so
+    /// that only the order views are made and dropped in does not matter.
     fn by_tab(mut messages: Vec<ClientMessage>) -> Vec<ClientMessage> {
         let key = |message: &ClientMessage| match message {
-            ClientMessage::Attach { tab, .. } => (*tab, 0),
-            ClientMessage::Resize { tab, .. } => (*tab, 1),
-            ClientMessage::Detach { tab } => (*tab, 2),
-            _ => (u64::MAX, 3),
+            ClientMessage::Attach { tab, .. }
+            | ClientMessage::Resize { tab, .. }
+            | ClientMessage::Detach { tab } => *tab,
+            _ => u64::MAX,
         };
         messages.sort_by_key(key);
         messages
     }
 
-    /// For each tab attached or resized in `messages`, by tab: how many
-    /// times it was attached, and the last size it was sent. The tab
-    /// `RootView` is made with is drawn alone before the first tree, so it
-    /// may be resized once when the tree places it.
-    fn sizes(messages: &[ClientMessage]) -> Vec<(u64, usize, (u16, u16))> {
-        let mut sizes: Vec<(u64, usize, (u16, u16))> = Vec::new();
-        for message in messages {
-            let (tab, attached, cells) = match *message {
-                ClientMessage::Attach { tab, cols, rows } => (tab, 1, (cols, rows)),
-                ClientMessage::Resize { tab, cols, rows } => (tab, 0, (cols, rows)),
-                _ => continue,
-            };
-            match sizes.iter_mut().find(|(id, _, _)| *id == tab) {
-                Some(entry) => {
-                    entry.1 += attached;
-                    entry.2 = cells;
-                }
-                None => sizes.push((tab, attached, cells)),
-            }
-        }
-        sizes.sort();
-        sizes
+    /// The cells of the pane `RootView` shows its tab in until the first
+    /// tree: the whole 1000 by 600 window.
+    fn window_cells(cx: &TestAppContext) -> (u16, u16) {
+        cells(
+            Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(600.))),
+            cx,
+        )
     }
 
     fn center(bounds: Bounds<Pixels>) -> Point<Pixels> {
@@ -1470,8 +1455,14 @@ mod tests {
             size_of("pane-30", &panes, cx),
         );
         assert_eq!(
-            sizes(&panes.news()),
-            [(VIM, 1, a), (B_TAB, 1, b), (C_TAB, 1, c)]
+            by_tab(panes.news()),
+            [
+                attach(VIM, window_cells(cx)),
+                resize(VIM, a),
+                attach(B_TAB, b),
+                attach(C_TAB, c),
+                ClientMessage::Subscribe,
+            ]
         );
         for _ in 0..5 {
             panes.draw(cx);
@@ -1874,7 +1865,14 @@ mod tests {
         assert_eq!(panes.views(cx), [VIM]);
         assert_eq!(panes.focus(cx), "root");
         let a = cells(panes.bounds("pane-10", cx), cx);
-        assert_eq!(sizes(&panes.news()), [(VIM, 1, a)]);
+        assert_eq!(
+            by_tab(panes.news()),
+            [
+                attach(VIM, window_cells(cx)),
+                resize(VIM, a),
+                ClientMessage::Subscribe,
+            ]
+        );
     }
 
     #[gpui_kit::test]
