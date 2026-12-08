@@ -19,9 +19,14 @@ use image::{DynamicImage, Frame, ImageDecoder, ImageReader, Limits, imageops};
 /// 6K wallpapers and 48 MP phone photos.
 pub(crate) const MAX_PIXELS: u64 = 50_000_000;
 
-/// The most the decoder may allocate at once, its output included: 4 bytes
-/// for each of `MAX_PIXELS`.
+/// The most a PNG decoder may allocate at once, its output included: 4
+/// bytes for each of `MAX_PIXELS`. The JPEG decoder takes no such limit;
+/// `MAX_PIXELS` bounds its output.
 const MAX_ALLOC: u64 = MAX_PIXELS * 4;
+
+/// The largest file read: the JPEG decoder reads the whole file into
+/// memory before its header.
+const MAX_FILE: u64 = MAX_ALLOC;
 
 /// The picture `path` names, cropped at its centre to the shape of `size`,
 /// scaled to `size` and laid over `under` at `opacity`, as one opaque BGRA
@@ -54,6 +59,14 @@ fn decode(
         return Err("is not a file".into());
     }
     let file = File::open(path).map_err(text)?;
+    // Checked again on what was opened, in case the path changed meanwhile.
+    let opened = file.metadata().map_err(text)?;
+    if !opened.is_file() {
+        return Err("is not a file".into());
+    }
+    if opened.len() > MAX_FILE {
+        return Err(format!("is {} bytes, over {MAX_FILE}", opened.len()));
+    }
     let mut reader = ImageReader::new(BufReader::new(file))
         .with_guessed_format()
         .map_err(text)?;
@@ -487,6 +500,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_over_the_size_limit_is_refused_before_it_is_read() {
+        let folder = Folder::new("bg-big");
+        let big = folder.0.join("big.jpg");
+        let file = fs::File::create(&big).unwrap();
+        file.set_len(super::MAX_FILE + 1).unwrap();
+        let error = decode_cover(&big, device(2, 2), 1.0, Rgb::hex(0))
+            .err()
+            .unwrap();
+        assert!(error.contains("bytes, over"), "{error}");
+    }
+
+    #[test]
     fn a_fifo_is_refused_without_blocking_and_a_symlink_is_followed() {
         let folder = Folder::new("bg-fifo");
         let fifo = folder.0.join("fifo.png");
@@ -521,10 +546,14 @@ pub(crate) mod tests {
     fn exif_orientation_turns_the_picture_upright() {
         let folder = Folder::new("bg-exif");
         let path = folder.0.join("turned.png");
-        // Stored 2 by 6, its thirds red, green and blue from the top, with
-        // orientation 6: shown turned a quarter clockwise, blue on the left.
-        let stored: RgbImage =
-            ImageBuffer::from_fn(2, 6, |_, y| [RED, GREEN, BLUE][y as usize / 2]);
+        // Stored 4 by 6 with orientation 6: shown turned a quarter clockwise.
+        // Its two middle columns are red, green and blue by thirds from the
+        // top, its outer ones black. Cropped across the file's own width,
+        // they are the 2 by 6 centre, shown with blue on the left.
+        let stored: RgbImage = ImageBuffer::from_fn(4, 6, |x, y| match x {
+            1 | 2 => [RED, GREEN, BLUE][y as usize / 2],
+            _ => Pixel([0, 0, 0]),
+        });
         let mut png = Vec::new();
         stored
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -539,6 +568,7 @@ pub(crate) mod tests {
         png.splice(after_header..after_header, chunk(b"eXIf", &exif));
         fs::write(&path, png).unwrap();
         let picture = decode_cover(&path, device(6, 2), 1.0, Rgb::hex(0)).unwrap();
+        assert_eq!(picture.size(0), device(6, 2));
         let row: Vec<_> = bgra(&picture)[..6]
             .iter()
             .map(|pixel| pixel[..3].to_vec())
