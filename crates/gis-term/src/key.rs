@@ -44,23 +44,40 @@ impl KeyEncoder {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         self.encoder.set_options_from_terminal(terminal.vt());
-        let (key, unshifted) = key_of(press.key);
+        let named = key_of(press.key);
+        // GPUI names a shifted character such as `@` and drops shift; the
+        // key was still pressed with shift.
+        let shift = press.shift || named.shift_in_name;
         let mut mods = Mods::empty();
         mods.set(Mods::CTRL, press.ctrl);
         mods.set(Mods::ALT, press.alt);
-        mods.set(Mods::SHIFT, press.shift);
+        mods.set(Mods::SHIFT, shift);
         mods.set(Mods::SUPER, press.cmd);
         // The encoder wants the text a layout types, never a control
         // character or a macOS function key's private-use character, and a
         // modifier types none.
         let is_modifier = matches!(
-            key,
+            named.key,
             Key::ShiftLeft | Key::ControlLeft | Key::AltLeft | Key::MetaLeft | Key::Fn
         );
-        let text = press.text.filter(|text| {
-            !is_modifier && !text.chars().any(|c| c.is_control() || is_private_use(c))
-        });
-        let consumed = if press.shift && text.is_some() {
+        let mut typed = [0; 4];
+        let text = press
+            .text
+            .filter(|text| {
+                !is_modifier && !text.chars().any(|c| c.is_control() || is_private_use(c))
+            })
+            .or_else(|| {
+                // With ctrl held GPUI gives no text, and the encoder needs the
+                // text the key types without ctrl to choose its bytes.
+                let c = if shift {
+                    named.shifted
+                } else {
+                    named.unshifted
+                };
+                c.filter(|_| press.ctrl)
+                    .map(|c| &*c.encode_utf8(&mut typed))
+            });
+        let consumed = if shift && text.is_some() {
             Mods::SHIFT
         } else {
             Mods::empty()
@@ -71,10 +88,10 @@ impl KeyEncoder {
             } else {
                 Action::Press
             })
-            .set_key(key)
+            .set_key(named.key)
             .set_mods(mods)
             .set_consumed_mods(consumed)
-            .set_unshifted_codepoint(unshifted.unwrap_or('\0'))
+            .set_unshifted_codepoint(named.unshifted.unwrap_or('\0'))
             .set_utf8(text);
         self.encoder.encode_to_vec(&self.event, out)
     }
@@ -84,8 +101,86 @@ fn is_private_use(c: char) -> bool {
     ('\u{E000}'..='\u{F8FF}').contains(&c)
 }
 
-/// The key GPUI names `name`, with the character it types unshifted, if any.
-fn key_of(name: &str) -> (Key, Option<char>) {
+/// A key as GPUI names it, read on a US layout (*first value*): other
+/// layouts give GPUI's text whenever ctrl is not held.
+#[derive(Clone, Copy)]
+struct Named {
+    key: Key,
+    /// The character the key types without shift.
+    unshifted: Option<char>,
+    /// The character the key types with shift.
+    shifted: Option<char>,
+    /// The name is the shifted character, such as `@` for the `2` key.
+    shift_in_name: bool,
+}
+
+impl Named {
+    fn plain(key: Key) -> Named {
+        Named {
+            key,
+            unshifted: None,
+            shifted: None,
+            shift_in_name: false,
+        }
+    }
+}
+
+/// The characters each US punctuation and digit key types, without and with
+/// shift.
+const US_SHIFTED: [(char, char, Key); 21] = [
+    ('`', '~', Key::Backquote),
+    ('1', '!', Key::Digit1),
+    ('2', '@', Key::Digit2),
+    ('3', '#', Key::Digit3),
+    ('4', '$', Key::Digit4),
+    ('5', '%', Key::Digit5),
+    ('6', '^', Key::Digit6),
+    ('7', '&', Key::Digit7),
+    ('8', '*', Key::Digit8),
+    ('9', '(', Key::Digit9),
+    ('0', ')', Key::Digit0),
+    ('-', '_', Key::Minus),
+    ('=', '+', Key::Equal),
+    ('[', '{', Key::BracketLeft),
+    (']', '}', Key::BracketRight),
+    ('\\', '|', Key::Backslash),
+    (';', ':', Key::Semicolon),
+    ('\'', '"', Key::Quote),
+    (',', '<', Key::Comma),
+    ('.', '>', Key::Period),
+    ('/', '?', Key::Slash),
+];
+
+const LETTERS: [Key; 26] = [
+    Key::A,
+    Key::B,
+    Key::C,
+    Key::D,
+    Key::E,
+    Key::F,
+    Key::G,
+    Key::H,
+    Key::I,
+    Key::J,
+    Key::K,
+    Key::L,
+    Key::M,
+    Key::N,
+    Key::O,
+    Key::P,
+    Key::Q,
+    Key::R,
+    Key::S,
+    Key::T,
+    Key::U,
+    Key::V,
+    Key::W,
+    Key::X,
+    Key::Y,
+    Key::Z,
+];
+
+fn key_of(name: &str) -> Named {
     let key = match name {
         "enter" => Key::Enter,
         "escape" => Key::Escape,
@@ -101,7 +196,14 @@ fn key_of(name: &str) -> (Key, Option<char>) {
         "down" => Key::ArrowDown,
         "left" => Key::ArrowLeft,
         "right" => Key::ArrowRight,
-        "space" => return (Key::Space, Some(' ')),
+        "space" => {
+            return Named {
+                key: Key::Space,
+                unshifted: Some(' '),
+                shifted: Some(' '),
+                shift_in_name: false,
+            };
+        }
         "shift" => Key::ShiftLeft,
         "control" => Key::ControlLeft,
         "alt" => Key::AltLeft,
@@ -134,77 +236,44 @@ fn key_of(name: &str) -> (Key, Option<char>) {
         _ => {
             let mut chars = name.chars();
             return match (chars.next(), chars.next()) {
-                (Some(c), None) => (key_of_char(c), Some(c)),
-                _ => (Key::Unidentified, None),
+                (Some(c), None) => key_of_char(c),
+                _ => Named::plain(Key::Unidentified),
             };
         }
     };
-    (key, None)
+    Named::plain(key)
 }
 
-/// The key of a US layout that types `c` unshifted.
-fn key_of_char(c: char) -> Key {
-    const LETTERS: [Key; 26] = [
-        Key::A,
-        Key::B,
-        Key::C,
-        Key::D,
-        Key::E,
-        Key::F,
-        Key::G,
-        Key::H,
-        Key::I,
-        Key::J,
-        Key::K,
-        Key::L,
-        Key::M,
-        Key::N,
-        Key::O,
-        Key::P,
-        Key::Q,
-        Key::R,
-        Key::S,
-        Key::T,
-        Key::U,
-        Key::V,
-        Key::W,
-        Key::X,
-        Key::Y,
-        Key::Z,
-    ];
-    const DIGITS: [Key; 10] = [
-        Key::Digit0,
-        Key::Digit1,
-        Key::Digit2,
-        Key::Digit3,
-        Key::Digit4,
-        Key::Digit5,
-        Key::Digit6,
-        Key::Digit7,
-        Key::Digit8,
-        Key::Digit9,
-    ];
-    match c {
-        'a'..='z' => LETTERS[usize::from(c as u8 - b'a')],
-        '0'..='9' => DIGITS[usize::from(c as u8 - b'0')],
-        '`' => Key::Backquote,
-        '-' => Key::Minus,
-        '=' => Key::Equal,
-        '[' => Key::BracketLeft,
-        ']' => Key::BracketRight,
-        '\\' => Key::Backslash,
-        ';' => Key::Semicolon,
-        '\'' => Key::Quote,
-        ',' => Key::Comma,
-        '.' => Key::Period,
-        '/' => Key::Slash,
-        _ => Key::Unidentified,
+fn key_of_char(c: char) -> Named {
+    if c.is_ascii_lowercase() {
+        return Named {
+            key: LETTERS[usize::from(c as u8 - b'a')],
+            unshifted: Some(c),
+            shifted: Some(c.to_ascii_uppercase()),
+            shift_in_name: false,
+        };
+    }
+    for (unshifted, shifted, key) in US_SHIFTED {
+        if c == unshifted || c == shifted {
+            return Named {
+                key,
+                unshifted: Some(unshifted),
+                shifted: Some(shifted),
+                shift_in_name: c == shifted,
+            };
+        }
+    }
+    Named {
+        key: Key::Unidentified,
+        unshifted: Some(c),
+        shifted: Some(c),
+        shift_in_name: false,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyEncoder, KeyPress};
+    use super::{KeyEncoder, KeyPress, key_of};
     use crate::Terminal;
 
     fn press(key: &str) -> KeyPress<'_> {
@@ -397,6 +466,162 @@ mod tests {
             encode(&mut encoder, &terminal, typed("up", "\u{F700}")),
             b"\x1b[A"
         );
+    }
+
+    fn ctrl(key: &str) -> KeyPress<'_> {
+        KeyPress {
+            ctrl: true,
+            ..press(key)
+        }
+    }
+
+    fn ctrl_shift(key: &str) -> KeyPress<'_> {
+        KeyPress {
+            shift: true,
+            ..ctrl(key)
+        }
+    }
+
+    /// GPUI gives no text while ctrl is held, and names a shifted
+    /// punctuation key by its shifted character with shift cleared: `@`, not
+    /// `shift-2`. The bytes are libghostty-vt's, as Ghostty sends them.
+    #[test]
+    fn ctrl_keys_without_text_send_ghosttys_bytes() {
+        let (mut encoder, terminal) = fresh();
+        let cases: [(KeyPress, &[u8]); 21] = [
+            (ctrl("@"), b"\x1b[64;5u"),
+            (ctrl_shift("2"), b"\x1b[64;5u"),
+            (ctrl("space"), b"\x00"),
+            (ctrl("2"), b"\x00"),
+            (ctrl("a"), b"\x01"),
+            (ctrl("z"), b"\x1a"),
+            (ctrl_shift("a"), b"\x1b[97;6u"),
+            (ctrl_shift("z"), b"\x1b[122;6u"),
+            (ctrl("["), b"\x1b[91;5u"),
+            (ctrl("\\"), b"\x1c"),
+            (ctrl("]"), b"\x1d"),
+            (ctrl("^"), b"\x1e"),
+            (ctrl("6"), b"\x1e"),
+            (ctrl("_"), b"\x1f"),
+            (ctrl_shift("-"), b"\x1f"),
+            (ctrl("-"), b"\x1b[45;5u"),
+            (ctrl("/"), b"\x1f"),
+            (ctrl("?"), b"\x7f"),
+            (ctrl("8"), b"\x7f"),
+            (ctrl("i"), b"\x1b[105;5u"),
+            (ctrl("m"), b"\x1b[109;5u"),
+        ];
+        for (press, expected) in cases {
+            assert_eq!(
+                encode(&mut encoder, &terminal, press),
+                expected,
+                "{press:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_letters_a_to_z_send_c0_bytes_but_i_and_m() {
+        let (mut encoder, terminal) = fresh();
+        for (i, letter) in ('a'..='z').enumerate() {
+            let name = letter.to_string();
+            let bytes = encode(&mut encoder, &terminal, ctrl(&name));
+            let expected = match letter {
+                'i' | 'm' => format!("\x1b[{};5u", u32::from(letter)).into_bytes(),
+                _ => vec![i as u8 + 1],
+            };
+            assert_eq!(bytes, expected, "ctrl+{letter}");
+        }
+    }
+
+    /// Every key name GPUI delivers for a US keyboard, crossed with the
+    /// modifiers, sends something in a fresh terminal, but for the keys
+    /// `deliberately_silent` names. The text is what GPUI's simulated input
+    /// method gives: the key's character without ctrl or alt, none with them.
+    #[test]
+    fn every_us_key_with_every_modifier_sends_something() {
+        // Option with a character key and no ctrl types what the layout
+        // gives it through the input method, and libghostty-vt, like Ghostty
+        // on macOS, does not read option as alt for it. The view never
+        // encodes such a key.
+        let deliberately_silent =
+            |press: &KeyPress| press.alt && !press.ctrl && key_of(press.key).unshifted.is_some();
+        const NAMED: [&str; 27] = [
+            "space",
+            "enter",
+            "tab",
+            "backspace",
+            "delete",
+            "escape",
+            "up",
+            "down",
+            "left",
+            "right",
+            "home",
+            "end",
+            "pageup",
+            "pagedown",
+            "f1",
+            "f2",
+            "f3",
+            "f4",
+            "f5",
+            "f6",
+            "f7",
+            "f8",
+            "f9",
+            "f10",
+            "f11",
+            "f12",
+            "insert",
+        ];
+        const CHARACTERS: &str =
+            "abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./~!@#$%^&*()_+{}|:\"<>?";
+        let characters: Vec<String> = CHARACTERS.chars().map(String::from).collect();
+        let names = NAMED
+            .iter()
+            .copied()
+            .chain(characters.iter().map(String::as_str));
+        // (ctrl, shift, alt)
+        let modifiers = [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+        ];
+        let (mut encoder, terminal) = fresh();
+        let mut wrong = Vec::new();
+        let mut count = 0;
+        for name in names {
+            for (ctrl, shift, alt) in modifiers {
+                let typed = match name {
+                    _ if ctrl || alt => None,
+                    "space" => Some(" ".to_owned()),
+                    "tab" => Some("\t".to_owned()),
+                    "enter" => Some("\n".to_owned()),
+                    _ if name.chars().count() != 1 => None,
+                    _ if shift => Some(name.to_uppercase()),
+                    _ => Some(name.to_owned()),
+                };
+                let press = KeyPress {
+                    key: name,
+                    text: typed.as_deref(),
+                    ctrl,
+                    shift,
+                    alt,
+                    ..KeyPress::default()
+                };
+                count += 1;
+                let sent = !encode(&mut encoder, &terminal, press).is_empty();
+                if sent == deliberately_silent(&press) {
+                    wrong.push(format!("{press:?} sent: {sent}"));
+                }
+            }
+        }
+        assert_eq!(count, 95 * 6);
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]

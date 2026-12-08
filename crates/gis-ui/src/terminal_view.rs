@@ -692,6 +692,16 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn ctrl_keys_gpui_gives_no_text_reach_gisd_once_each(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("view-ctrl-keys", empty_tree(), json!({}));
+        let (window, client) = bare_view(&daemon, cx);
+        cx.simulate_keystrokes(window.into(), "ctrl-[ ctrl-shift-a ctrl-_");
+        let inputs = inputs(&received_by_now(&daemon, &client));
+        let expected: [&[u8]; 3] = [b"\x1b[91;5u", b"\x1b[97;6u", b"\x1f"];
+        assert_eq!(inputs, expected);
+    }
+
+    #[gpui_kit::test]
     fn criterion_5_escape_is_encoded_in_the_modes_gisd_sent(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let daemon = FakeDaemon::start("view-kitty", empty_tree(), json!({}));
