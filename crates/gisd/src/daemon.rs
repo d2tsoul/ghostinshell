@@ -175,8 +175,8 @@ impl Daemon {
         cwd: &Path,
         add: impl FnOnce(&mut Tree) -> Result<(), TreeError>,
     ) -> Result<(WorkspaceId, PaneId, TabId), String> {
-        let directory = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-        let branch = gis_git::branch(&directory);
+        let title = program_name(&self.config.shell);
+        let (directory, branch) = place(cwd);
         let mut state = self.state();
         let before = state.tree.window.clone();
         add(&mut state.tree).map_err(tree_error)?;
@@ -189,12 +189,11 @@ impl Daemon {
                     .expect("the tab was just added");
                 state
                     .tree
-                    .set_tab_title(ids.2, &session.title())
+                    .set_tab_title(ids.2, &title)
                     .expect("the tab was just added");
-                let directory = Some(directory.to_string_lossy().into_owned());
                 state
                     .tree
-                    .set_directory(ids.0, directory, branch)
+                    .set_directory(ids.0, Some(directory), branch)
                     .expect("the tab's workspace is in the tree");
                 state.sessions.insert(ids.2, Arc::new(session));
                 Daemon::tree_changed(&mut state);
@@ -265,10 +264,12 @@ impl Daemon {
             (session, was_focused, state.refreshes)
         };
         let title = session.title();
-        let directory = was_focused.then(|| {
-            let cwd = session.cwd();
-            let branch = cwd.as_deref().and_then(gis_git::branch);
-            (cwd.map(|cwd| cwd.to_string_lossy().into_owned()), branch)
+        let directory = was_focused.then(|| match session.cwd() {
+            Some(cwd) => {
+                let (directory, branch) = place(&cwd);
+                (Some(directory), branch)
+            }
+            None => (None, None),
         });
         // Whoever closed the tab has ended its session, so this drop ends
         // and joins nothing.
@@ -442,6 +443,23 @@ fn focused(tree: &Tree) -> Option<(WorkspaceId, PaneId, TabId)> {
     let workspace = tree.workspace(tree.window.selected_workspace?)?;
     let pane = workspace.pane(workspace.focused_pane)?;
     Some((workspace.id, pane.id, pane.active_tab))
+}
+
+/// `cwd` as the tree shows it, symbolic links resolved, and its branch.
+fn place(cwd: &Path) -> (String, Option<String>) {
+    let directory = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let branch = gis_git::branch(&directory);
+    (directory.to_string_lossy().into_owned(), branch)
+}
+
+/// A program's file name, a terminal's title until the program sets one,
+/// as `Session::title` gives it.
+fn program_name(program: &str) -> String {
+    let path = Path::new(program);
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// The workspace whose focused tab is `tab`.
@@ -1600,8 +1618,9 @@ mod tests {
         });
 
         let closing = Arc::clone(&test);
-        thread::spawn(move || closing.ok("tab.close", json!({"tab": tab.0})));
+        let closed = thread::spawn(move || closing.ok("tab.close", json!({"tab": tab.0})));
         wait_for(Duration::from_secs(2), "the shell exits", || !running(pid));
+        assert_eq!(closed.join().unwrap(), json!({}));
         let tree = trees
             .next(Duration::from_secs(2))
             .expect("a tree after the close");

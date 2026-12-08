@@ -14,7 +14,8 @@ const LIMIT: Duration = Duration::from_secs(1);
 /// read, or when `git` fails or runs past `LIMIT`.
 ///
 /// `git` runs with gisd's own `PATH` and git config, stdin from `/dev/null`,
-/// no terminal prompt and no optional locks, so it writes nothing to the
+/// no terminal prompt, no optional locks and no `GIT_DIR` or `GIT_WORK_TREE`
+/// of gisd's, so it writes nothing to the
 /// repository and never waits for input. One past `LIMIT` is killed and
 /// reaped here; a process it started itself is left to run out, holding
 /// only an unlinked file. Starts no thread.
@@ -25,6 +26,8 @@ pub fn branch(dir: &Path) -> Option<String> {
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
         .stdin(Stdio::null())
         .stdout(output.try_clone().ok()?)
         .stderr(Stdio::null())
