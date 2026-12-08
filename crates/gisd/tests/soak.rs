@@ -14,7 +14,7 @@ use serde_json::{Map, json};
 /// The budgets of `docs/ARCHITECTURE.md`, in MB of 1,048,576 bytes.
 const BUDGETS: [(&str, f64); 5] = [
     ("app-idle", 150.0),
-    ("gisd-idle", 30.0),
+    ("gisd-idle", 1.0),
     ("terminal-full", 18.0),
     ("output-2gb", 5.0),
     ("tabs-1000", 5.0),
