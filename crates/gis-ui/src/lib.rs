@@ -1,6 +1,7 @@
 //! GPUI views of the app.
 
 mod action;
+mod background_image;
 mod command_palette;
 #[cfg(test)]
 mod fake_daemon;

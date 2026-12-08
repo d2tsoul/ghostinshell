@@ -66,7 +66,8 @@ pub fn load_config_from(named: Option<&Path>, dir: &Path) -> Result<Config, Conf
             return Err(error(path, line, err.message().trim_end().to_owned()));
         }
     };
-    file.into_config(std::env::var_os("HOME"))
+    let folder = path.parent().unwrap_or(Path::new(""));
+    file.into_config(std::env::var_os("HOME"), folder)
         .map_err(|invalid| error(path, line_at(&bytes, invalid.span.start), invalid.message))
 }
 
@@ -153,7 +154,8 @@ impl Invalid {
 }
 
 impl File {
-    fn into_config(self, home: Option<OsString>) -> Result<Config, Invalid> {
+    /// `folder` holds the file read: a relative `background-image` is in it.
+    fn into_config(self, home: Option<OsString>, folder: &Path) -> Result<Config, Invalid> {
         let mut config = Config::default();
         if let Some(theme) = self.theme
             && theme.get_ref() != "twilight"
@@ -165,7 +167,7 @@ impl File {
             return Err(Invalid::at(&theme, message));
         }
         if let Some(image) = self.background_image {
-            config.background_image = Some(expand_home(image, home)?);
+            config.background_image = Some(folder.join(expand_home(image, home)?));
         }
         if let Some(opacity) = self.background_image_opacity {
             config.background_image_opacity = fraction("background-image-opacity", opacity)?;
@@ -510,6 +512,35 @@ mod tests {
             3,
             "background-image",
         );
+    }
+
+    #[test]
+    fn criterion_7_a_relative_image_is_in_the_folder_of_the_file_read() {
+        let line = "background-image = \"pics/wall.png\"\n";
+        let folder = Folder::with("c7-relative", line);
+        let config = folder.load().unwrap();
+        assert_eq!(
+            config.background_image,
+            Some(folder.0.join("pics/wall.png"))
+        );
+
+        let elsewhere = Folder::new("c7-named");
+        let named = elsewhere.0.join("other.toml");
+        fs::write(&named, line).unwrap();
+        let config = load_config_from(Some(&named), &folder.0).unwrap();
+        assert_eq!(
+            config.background_image,
+            Some(elsewhere.0.join("pics/wall.png"))
+        );
+
+        let image = |name, path: &str| {
+            loaded(name, &format!("background-image = {path:?}\n")).background_image
+        };
+        assert_eq!(
+            image("c7-absolute", "/w.png"),
+            Some(PathBuf::from("/w.png"))
+        );
+        assert_eq!(image("c7-home", "~/w.png"), Some(home().join("w.png")));
     }
 
     #[test]

@@ -11,6 +11,7 @@ gis-core = { path = "../gis-core" }
 gis-proto = { path = "../gis-proto" }
 gis-term = { path = "../gis-term" }
 gpui-kit.workspace = true
+image.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

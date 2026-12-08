@@ -9,12 +9,13 @@ use gpui_kit::{
     point, px, relative, size,
 };
 
+use crate::background_image::BackgroundImage;
 use crate::terminal_grid::GridCell;
 use crate::terminal_view::TerminalView;
 
 /// Paints the rows a `TerminalView` shows into all the space it is given,
-/// with GPUI's text system and glyph atlas: the theme's background, cell
-/// backgrounds, selected cells on the theme's `selection`, the cursor, the
+/// with GPUI's text system and glyph atlas: its share of the background
+/// picture, or with none the theme's background, then cell backgrounds, selected cells on the theme's `selection`, the cursor, the
 /// text, then the input method's marked text at the cursor, underlined.
 /// Scrolled back, the rows fetched from the scrollback come first and the
 /// live grid's follow, the cursor with its row. It tells the view where it
@@ -244,7 +245,9 @@ impl Element for TerminalElement {
                 cx,
             );
         }
-        window.paint_quad(fill(bounds, buffers.background));
+        if !BackgroundImage::paint_share(bounds, window, cx) {
+            window.paint_quad(fill(bounds, buffers.background));
+        }
         for (quad, colour) in &buffers.quads {
             window.paint_quad(fill(*quad, *colour));
         }
