@@ -70,27 +70,29 @@ pub struct TerminalView {
     scroll: Scroll,
     /// Wheel movement not yet a whole row, in pixels; up is positive.
     wheel: Pixels,
-    /// The id of the one `rows` request in flight, if any.
+    /// The id of the one `rows` request in flight, if any; none while live.
     asked: Option<u64>,
     /// The id of the next `rows` request.
     next_id: u64,
+    /// `gisd` answered that the tab holds no scrollback, and no output has
+    /// come since: the wheel asks nothing.
+    no_scrollback: bool,
 }
 
 /// Where the view is in its tab's scrollback.
 enum Scroll {
     /// The mirror's screen, read on every draw.
     Live,
-    /// Scrolled back: the live rows shown stay as they were when it left
-    /// live, while output goes on into the mirror.
+    /// Scrolled back: from the first answer on, the live rows shown stay as
+    /// they were then, while output goes on into the mirror.
     Back(Back),
 }
 
 struct Back {
-    /// The first request id of this time back; answers to earlier ones are
-    /// for another time back.
-    first_id: u64,
-    /// The rows of scrollback the first answer of this time back gave;
-    /// rows are counted from the oldest, so this anchors every request.
+    /// The rows of scrollback the first answer of this time back gave, or
+    /// the latest that brought fewer rows than asked; rows are counted from
+    /// the oldest, so this anchors every request. None until the first
+    /// answer, while the live rows are still read.
     history: Option<u64>,
     /// How many rows above the live screen's top row the top row shown is.
     offset: u64,
@@ -144,6 +146,7 @@ impl TerminalView {
             wheel: px(0.),
             asked: None,
             next_id: 1,
+            no_scrollback: false,
         })
     }
 
@@ -165,6 +168,9 @@ impl TerminalView {
     }
 
     pub fn feed(&mut self, feed: Feed<'_>, cx: &mut Context<Self>) {
+        if let Feed::Screen(_) | Feed::Output(_) = feed {
+            self.no_scrollback = false;
+        }
         match feed {
             Feed::Screen(bytes) => {
                 self.go_live();
@@ -231,9 +237,8 @@ impl TerminalView {
             return;
         }
         match &mut self.scroll {
-            Scroll::Live if rows > 0 => {
+            Scroll::Live if rows > 0 && !self.no_scrollback => {
                 self.scroll = Scroll::Back(Back {
-                    first_id: self.next_id,
                     history: None,
                     offset: rows.unsigned_abs(),
                     fetched: None,
@@ -281,8 +286,9 @@ impl TerminalView {
     }
 
     /// Takes the answer to request `id`. Only the answer to the request in
-    /// flight, sent since the view last left live, is kept; any other is
-    /// dropped. Its rows replace the rows fetched before.
+    /// flight is kept; any other is dropped. The first answer of a time back
+    /// freezes the live rows as they stand at its `history`; a later one's
+    /// rows replace the rows fetched before.
     fn answered(&mut self, id: u64, from: u64, count: u64, history: u64, bytes: &[u8]) {
         if self.asked != Some(id) {
             return;
@@ -291,59 +297,62 @@ impl TerminalView {
         let (Scroll::Back(back), Some((cols, rows))) = (&mut self.scroll, self.sent) else {
             return;
         };
-        if id < back.first_id {
-            self.ask();
-            return;
-        }
-        let anchor = *back.history.get_or_insert(history);
-        let offset = anchor.saturating_sub(from);
-        let whole = count > 0 && count == offset.min(u64::from(rows));
-        // Fewer rows than asked: the scrollback lost rows since this time
-        // back began, so the next request starts from what it holds now.
-        let anchor = if count > 0 && !whole {
-            *back.history.insert(history)
-        } else {
-            anchor
-        };
-        back.offset = back.offset.min(anchor);
-        if back.offset == 0 {
-            self.go_live();
-            return;
-        }
-        if whole {
-            let fetched = match back.fetched.take() {
-                Some(fetched) => Ok(fetched),
-                None => Fetched::new(cols, rows),
-            };
-            match fetched {
-                Ok(mut fetched) => {
-                    fetched.offset = offset;
-                    fetched.terminal.write(b"\x1bc");
-                    fetched.terminal.write(bytes);
-                    match fetched.grid.update(&fetched.terminal, &self.config.theme) {
-                        Ok(()) => back.fetched = Some(fetched),
-                        Err(err) => eprintln!(
-                            "ghostinshell: cannot read rows of tab {}: {err}",
-                            self.tab.0
-                        ),
+        if let Some(anchor) = back.history {
+            let offset = anchor.saturating_sub(from);
+            if count != offset.min(u64::from(rows)) {
+                // Fewer rows than asked: the scrollback shrank since the
+                // anchor (`ESC[3J`), so the view anchors on what it holds
+                // now, or goes live if that explains nothing.
+                back.history = Some(if history < anchor { history } else { 0 });
+                back.fetched = None;
+            } else {
+                let fetched = match back.fetched.take() {
+                    Some(fetched) => Ok(fetched),
+                    None => Fetched::new(cols, rows),
+                };
+                match fetched {
+                    Ok(mut fetched) => {
+                        fetched.offset = offset;
+                        fetched.terminal.write(b"\x1bc");
+                        fetched.terminal.write(bytes);
+                        match fetched.grid.update(&fetched.terminal, &self.config.theme) {
+                            Ok(()) => back.fetched = Some(fetched),
+                            Err(err) => eprintln!(
+                                "ghostinshell: cannot read rows of tab {}: {err}",
+                                self.tab.0
+                            ),
+                        }
                     }
+                    Err(err) => eprintln!(
+                        "ghostinshell: cannot hold rows of tab {}: {err}",
+                        self.tab.0
+                    ),
                 }
-                Err(err) => eprintln!(
-                    "ghostinshell: cannot hold rows of tab {}: {err}",
-                    self.tab.0
-                ),
+            }
+        } else {
+            back.history = Some(history);
+            if let Err(err) = self.grid.update(&self.mirror, &self.config.theme) {
+                eprintln!("ghostinshell: cannot read tab {}: {err}", self.tab.0);
             }
         }
-        self.ask();
+        let held = back.history.unwrap_or(0);
+        back.offset = back.offset.min(held);
+        if held == 0 {
+            self.no_scrollback = history == 0;
+            self.go_live();
+        } else {
+            self.ask();
+        }
     }
 
-    /// Shows the live screen again and lets go of every fetched row. A
-    /// request in flight stays so, and its answer is then dropped.
+    /// Shows the live screen again and lets go of every fetched row and of
+    /// the request in flight, whose answer is then dropped.
     fn go_live(&mut self) {
         if let Scroll::Back(_) = self.scroll {
             self.scroll = Scroll::Live;
             self.grid.redraw_all();
         }
+        self.asked = None;
         self.wheel = px(0.);
     }
 
@@ -383,6 +392,7 @@ impl TerminalView {
             let size = (cols.min(MAX_CELLS), rows.min(MAX_CELLS));
             if self.sent != Some(size) {
                 self.go_live();
+                self.no_scrollback = false;
                 let (cols, rows) = size;
                 let tab = self.tab.0;
                 self.send(match self.sent {
@@ -396,7 +406,7 @@ impl TerminalView {
             }
         }
         if self.sent.is_some()
-            && let Scroll::Live = self.scroll
+            && let Scroll::Live | Scroll::Back(Back { history: None, .. }) = self.scroll
             && let Err(err) = self.grid.update(&self.mirror, &self.config.theme)
         {
             eprintln!("ghostinshell: cannot read tab {}: {err}", self.tab.0);
@@ -612,7 +622,8 @@ impl EntityInputHandler for TerminalView {
     }
 
     /// New marked text replaces the old; empty text ends the composition and
-    /// sends nothing.
+    /// sends nothing. Text composed is on its way to the shell, so the view
+    /// goes live to show it at the live cursor.
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
@@ -621,6 +632,9 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !text.is_empty() {
+            self.go_live();
+        }
         self.marked = SharedString::from(text.to_owned());
         cx.notify();
     }
@@ -655,6 +669,7 @@ impl EntityInputHandler for TerminalView {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashSet;
     use std::io::BufReader;
     use std::os::unix::net::UnixListener;
     use std::rc::Rc;
@@ -778,12 +793,18 @@ pub(crate) mod tests {
     /// Runs `input` on a GPUI Kit `TestInput` for the view, as the input
     /// method does, and returns the underlines of the frame it drew next.
     fn with_input_method(
-        window: WindowHandle<TerminalView>,
+        window: impl Into<AnyWindowHandle>,
         cx: &mut TestAppContext,
         input: impl FnOnce(&mut TestInput, &mut gpui_kit::App),
     ) -> Vec<gpui_kit::Underline> {
         cx.update_window(window.into(), |root, window, cx| {
-            let view = root.downcast::<TerminalView>().unwrap();
+            let view = match root.downcast::<TerminalView>() {
+                Ok(view) => view,
+                Err(root) => {
+                    let root = root.downcast::<RootView>().unwrap();
+                    root.read(cx).terminal().unwrap().clone()
+                }
+            };
             let bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
             input(
                 &mut TestInput::new(ElementInputHandler::new(bounds, view), window),
@@ -1384,7 +1405,9 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_gisd_that_never_answers_rows_leaves_keys_working(cx: &mut TestAppContext) {
+    fn a_gisd_that_never_answers_rows_leaves_keys_and_the_next_scroll_working(
+        cx: &mut TestAppContext,
+    ) {
         let daemon = FakeDaemon::start("scroll-unanswered", empty_tree(), json!({}));
         let screen = hundred_lines().screen_bytes().unwrap();
         let (window, marker) = root_showing(&daemon, &screen, cx);
@@ -1403,6 +1426,134 @@ pub(crate) mod tests {
         let expected: [&[u8]; 1] = [b"a"];
         assert_eq!(inputs(&received), expected);
         assert!(is_live(window, cx));
+
+        daemon.serve_rows(hundred_lines());
+        scroll_to(window, 10., "n68", cx);
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1003)),
+            [(1, 0, 0), (2, 0, 0), (3, 67, 10)]
+        );
+    }
+
+    /// How long a test watches for `rows` requests that must not come.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    fn stay_quiet(window: WindowHandle<RootView>, cx: &mut TestAppContext) {
+        let until = Instant::now() + QUIET;
+        run_until(window, cx, "the end of the quiet", |_| {
+            Instant::now() >= until
+        });
+    }
+
+    #[gpui_kit::test]
+    fn scrollback_cleared_while_scrolled_back_re_anchors_or_returns_to_live(
+        cx: &mut TestAppContext,
+    ) {
+        let (daemon, window, marker) = scrolling_view("scroll-cleared", cx);
+        scroll_to(window, 10., "n68", cx);
+
+        let mut cut = hundred_lines();
+        cut.write(b"\x1b[3J");
+        for n in 1..=30 {
+            cut.write(format!("m{n}\r\n").as_bytes());
+        }
+        assert_eq!(cut.history_len().unwrap(), 30);
+        daemon.serve_rows(cut);
+        scroll_to(window, 10., "n88", cx);
+        stay_quiet(window, cx);
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1001)),
+            [(1, 0, 0), (2, 67, 10), (3, 57, 20), (4, 10, 20)]
+        );
+
+        let mut cleared = hundred_lines();
+        cleared.write(b"\x1b[3J");
+        assert_eq!(cleared.history_len().unwrap(), 0);
+        daemon.serve_rows(cleared);
+        wheel(window, lines(1.), cx);
+        run_until(window, cx, "live with n100", |cx| {
+            is_live(window, cx) && shown(window, cx)[22] == "n100"
+        });
+        stay_quiet(window, cx);
+        assert_eq!(held(window, cx), 0);
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1002)),
+            [(1, 0, 0), (2, 67, 10), (3, 57, 20), (4, 10, 20), (5, 9, 21)]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn composing_while_scrolled_back_goes_live_and_marks_the_live_cursor(cx: &mut TestAppContext) {
+        let (daemon, window, marker) = scrolling_view("scroll-compose", cx);
+        scroll_to(window, 10., "n68", cx);
+        let cell = cell(cx);
+        let scale = cx
+            .update_window(window.into(), |_, window, _| window.scale_factor())
+            .unwrap();
+
+        let composing = with_input_method(window, cx, |input, cx| {
+            input.compose_text(None, "に", None, cx)
+        });
+        assert!(is_live(window, cx));
+        assert_eq!(held(window, cx), 0);
+        assert_eq!(composing.len(), 1, "{composing:?}");
+        let under = composing[0].bounds;
+        let (row_23, row_24) = (
+            (cell.height * 23.).scale(scale).0,
+            (cell.height * 24.).scale(scale).0,
+        );
+        assert!(
+            under.origin.x.0.abs() <= 1. && under.origin.y.0 > row_23 && under.origin.y.0 <= row_24,
+            "the underline is at {under:?}, not under the live cursor at column 0 of row 23"
+        );
+
+        with_input_method(window, cx, |input, cx| input.commit_text("日本", cx));
+        let expected: [&[u8]; 1] = ["日本".as_bytes()];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+    }
+
+    #[gpui_kit::test]
+    fn output_before_the_first_answer_shows_no_row_twice(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("scroll-early-output", empty_tree(), json!({}));
+        let mut terminal = hundred_lines();
+        let (window, _) = root_showing(&daemon, &terminal.screen_bytes().unwrap(), cx);
+        run_until(window, cx, "n100 on row 22", |cx| {
+            shown(window, cx)[22] == "n100"
+        });
+        wheel(window, lines(10.), cx);
+        daemon.wait_for("the first rows", |received| rows_asked(received).len() == 1);
+
+        let more: String = (101..=105).map(|n| format!("n{n}\r\n")).collect();
+        terminal.write(more.as_bytes());
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: more.into_bytes(),
+        });
+        let history = terminal.history_len().unwrap() as u64;
+        daemon.serve_rows(terminal);
+        daemon.send(&DaemonMessage::Rows {
+            id: 1,
+            tab: 3,
+            from: 0,
+            count: 0,
+            history,
+        });
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: Vec::new(),
+        });
+        run_until(window, cx, "n73 on top", |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && shown(window, cx)[0] == "n73"
+        });
+        let rows = shown(window, cx);
+        let mut seen = HashSet::new();
+        assert!(
+            rows.iter()
+                .filter(|row| !row.is_empty())
+                .all(|row| seen.insert(row)),
+            "{rows:?}"
+        );
+        assert_eq!(rows[10], "n83");
     }
 
     #[gpui_kit::test]
@@ -1470,20 +1621,62 @@ pub(crate) mod tests {
         terminal.write(b"\x1b[?1049h\x1b[Hfull screen");
         assert_eq!(terminal.history_len().unwrap(), 0);
         let screen = terminal.screen_bytes().unwrap();
-        daemon.serve_rows(terminal);
         let (window, marker) = root_showing(&daemon, &screen, cx);
         run_until(window, cx, "the alternate screen", |cx| {
             shown(window, cx)[0] == "full screen"
         });
         wheel(window, lines(-5.), cx);
         wheel(window, lines(10.), cx);
+        daemon.wait_for("the probe", |received| rows_asked(received).len() == 1);
+        let output = |text: &[u8]| {
+            daemon.send_frame(&Frame {
+                tab: 3,
+                bytes: text.to_vec(),
+            })
+        };
+        output(b"\x1b[2Hstill live");
+        run_until(window, cx, "output while the probe is out", |cx| {
+            shown(window, cx)[1] == "still live"
+        });
+        daemon.serve_rows(terminal);
+        daemon.send(&DaemonMessage::Rows {
+            id: 1,
+            tab: 3,
+            from: 0,
+            count: 0,
+            history: 0,
+        });
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: Vec::new(),
+        });
         run_until(window, cx, "the answer", |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && is_live(window, cx)
+        });
+        for _ in 0..5 {
+            wheel(window, lines(10.), cx);
+        }
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1001)),
+            [(1, 0, 0)],
+            "no probe until output comes"
+        );
+
+        output(b"\x1b[3Hmore");
+        run_until(window, cx, "more on row 2", |cx| {
+            shown(window, cx)[2] == "more"
+        });
+        for _ in 0..5 {
+            wheel(window, lines(10.), cx);
+        }
+        run_until(window, cx, "the second answer", |cx| {
             with_view(window, cx, |view| view.asked.is_none()) && is_live(window, cx)
         });
         assert_eq!(shown(window, cx)[0], "full screen");
         assert_eq!(
-            rows_asked(&received_by(&daemon, &marker, 1001)),
-            [(1, 0, 0)]
+            rows_asked(&received_by(&daemon, &marker, 1002)),
+            [(1, 0, 0), (2, 0, 0)],
+            "one probe for output and a gesture"
         );
 
         let bare = FakeDaemon::start("scroll-unsized", empty_tree(), json!({}));
