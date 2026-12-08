@@ -743,8 +743,8 @@ mod tests {
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, tree_on};
     use crate::reader::{ReaderWatch, read_daemon};
     use crate::sidebar::{SIDEBAR_WIDTH, Sidebar};
-    use crate::startup::open_app_window;
     use crate::startup::tests::app_window;
+    use crate::startup::{open_app_window, terminal_tab};
     use crate::tab_bar::TAB_BAR_HEIGHT;
     use crate::terminal_element::{cell_size, hsla};
     use crate::terminal_view::tests::{draw, pane_window_size, run_until};
@@ -3221,5 +3221,160 @@ mod tests {
                 .any(|quad| quad.bounds == terminal.scale(scale) && quad.background == background),
             "no quad of the theme's background covers {terminal:?}"
         );
+    }
+
+    /// The tree a reopened app finds in `gisd`: workspace 1 (pane C with
+    /// `C_TAB`) and workspace 2, selected, split right into pane A (tabs 1
+    /// and 2, 2 active) and pane B (tab 3), B focused.
+    fn reopened_tree() -> Tree {
+        let first = workspace(1, leaf(C), vec![pane(C, &[(C_TAB, "zsh")], C_TAB)], C);
+        let panes = vec![
+            pane(A, &[(1, "zsh"), (2, "zsh")], 2),
+            pane(B, &[(3, "zsh")], 3),
+        ];
+        let second = workspace(2, split(Axis::Right, 0.5, leaf(A), leaf(B)), panes, B);
+        let mut tree = tree_of(vec![first, second]);
+        tree.window.selected_workspace = Some(WorkspaceId(2));
+        tree
+    }
+
+    /// The rows of tab `tab`'s view, top to bottom, as drawn.
+    fn shown(panes: &Panes, tab: u64, cx: &TestAppContext) -> Vec<String> {
+        panes.view(tab, cx).read_with(cx, |view, _| {
+            let shown = view.shown();
+            (0..shown.rows())
+                .map(|row| shown.row_text(row).trim_end().to_owned())
+                .collect()
+        })
+    }
+
+    /// GHO-26, criteria 2 to 5. The app started as `main` starts it, on a
+    /// `gisd` that kept the tree of an earlier run, shows that tree, attaches
+    /// only the tabs on screen, and sends keys and the wheel's `rows` to the
+    /// focused pane's tab.
+    #[gpui_kit::test]
+    fn reopening_draws_the_kept_tree_and_reattaches_each_tab_on_screen(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let daemon = FakeDaemon::start(
+            "reopen-story",
+            serde_json::to_value(reopened_tree()).unwrap(),
+            json!({}),
+        );
+        let config = Config::default();
+        let mut client = daemon.connect();
+        let tab = terminal_tab(&mut client).unwrap();
+        let writer = client.try_clone().unwrap();
+        let test_writer = client.try_clone().unwrap();
+        let inbox = read_daemon(client).unwrap();
+        let opening = cx.update(|cx| {
+            open_app_window(None, cx, move |_, cx| {
+                cx.new(|cx| RootView::new(config, writer, tab, inbox, cx))
+            })
+        });
+        let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
+        assert_eq!(tab, TabId(3));
+        let viewport = cx
+            .update_window(window, |_, window, _| window.viewport_size())
+            .unwrap();
+        settle(cx, "the first tree", |cx| {
+            root.read_with(cx, |root, _| {
+                root.connection.as_ref().is_some_and(|c| c.tree.is_some())
+            })
+        });
+        draw(window, cx);
+        cx.run_until_parked();
+        let mut panes = Panes {
+            daemon,
+            window,
+            root,
+            client: test_writer,
+            seen: 0,
+            marker: 1000,
+            syncs: 0,
+        };
+
+        let area = Bounds::new(
+            point(px(SIDEBAR_WIDTH), px(0.)),
+            size(viewport.width - px(SIDEBAR_WIDTH), viewport.height),
+        );
+        let (a, b) = (
+            cells(panes.bounds("pane-10", cx), cx),
+            cells(panes.bounds("pane-20", cx), cx),
+        );
+        assert_eq!(
+            panes.news(),
+            [
+                ClientMessage::GetTree { id: 1 },
+                ClientMessage::Subscribe,
+                attach(3, cells(area, cx)),
+                attach(2, a),
+                resize(3, b),
+            ],
+            "criterion 2"
+        );
+
+        for tab in 1..=3 {
+            panes
+                .daemon
+                .send_screen(tab, format!("screen-{tab}").as_bytes());
+        }
+        panes.sync(cx);
+        panes.draw(cx);
+        assert_eq!(panes.views(cx), [2, 3], "criterion 3");
+        assert_eq!(panes.row_0(2, cx), "screen-2", "criterion 3");
+        assert_eq!(panes.row_0(3, cx), "screen-3", "criterion 3");
+        let sidebar = panes.sidebar_text(cx);
+        for title in ["Workspace 1", "Workspace 2"] {
+            assert!(
+                holds(&sidebar, title),
+                "criterion 3: {title} in {sidebar:?}"
+            );
+        }
+        assert_eq!(panes.news(), [], "criterion 3");
+
+        assert_eq!(panes.focus(cx), "tab 3", "criterion 4");
+        cx.simulate_keystrokes(panes.window, "x tab");
+        panes.daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: b"\x1b[?1h".to_vec(),
+        });
+        panes.sync(cx);
+        cx.simulate_keystrokes(panes.window, "up");
+        assert_eq!(
+            panes.frames(),
+            [
+                (3, b"x".to_vec()),
+                (3, b"\t".to_vec()),
+                (3, b"\x1bOA".to_vec())
+            ],
+            "criterion 4"
+        );
+
+        let mut printed = gis_term::Terminal::new(80, 24, 1 << 20).unwrap();
+        for n in 1..=100 {
+            printed.write(format!("n{n}\r\n").as_bytes());
+        }
+        panes.daemon.serve_rows(printed);
+        wheel_over(panes.window, center(panes.bounds("pane-20", cx)), cx);
+        let view = panes.view(3, cx);
+        run_until(panes.window, cx, "n68 on top of tab 3", |cx| {
+            view.read_with(cx, |view, _| view.asked().is_none())
+                && shown(&panes, 3, cx).first().map(String::as_str) == Some("n68")
+        });
+        let rows: Vec<(u64, u64, u64)> = panes
+            .news()
+            .iter()
+            .map(|message| match message {
+                ClientMessage::Rows {
+                    tab, from, count, ..
+                } => (*tab, *from, *count),
+                other => panic!("criterion 5: {other:?} sent with the wheel"),
+            })
+            .collect();
+        assert_eq!(rows, [(3, 0, 0), (3, 67, 10)], "criterion 5");
+        let rows_shown = shown(&panes, 3, cx);
+        let expected: Vec<String> = (68..=77).map(|n| format!("n{n}")).collect();
+        assert_eq!(rows_shown[..10], expected, "criterion 5");
+        assert!(rows_shown.iter().any(|row| row == "n70"), "criterion 5");
     }
 }
