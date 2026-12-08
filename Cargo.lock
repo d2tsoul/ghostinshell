@@ -2302,7 +2302,12 @@ dependencies = [
 name = "gisd"
 version = "0.1.0"
 dependencies = [
+ "gis-config",
+ "gis-core",
  "gis-proto",
+ "gis-term",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]
