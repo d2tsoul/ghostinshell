@@ -56,7 +56,9 @@ struct Started {
     stopped: bool,
 }
 
-/// Stops each recorded pid once, whoever calls first.
+/// Stops each recorded pid once, whoever calls first. It holds the record
+/// until it is done, so a caller that finds `stopped`, or calls second,
+/// goes on only once everything is stopped.
 ///
 /// `gisd` is stopped first and stays unreaped, so its pid is not reused and
 /// it reaps none of its children. A shell is killed only while its parent
@@ -66,17 +68,14 @@ struct Started {
 /// `gisd` died and so hung up by its closed PTY, is not signalled. Then the
 /// children are killed and reaped.
 fn stop(started: &Mutex<Started>) {
+    let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
     let Started {
         gisd,
         children,
         shells,
         ..
-    } = {
-        let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken = std::mem::take(&mut *started);
-        started.stopped = true;
-        taken
-    };
+    } = std::mem::take(&mut *started);
+    started.stopped = true;
     for child in &children {
         signal(child.id(), libc::SIGSTOP);
     }
