@@ -1,3 +1,7 @@
+mod terminal;
+
+pub use terminal::Terminal;
+
 #[cfg(test)]
 mod tests {
     use libghostty_vt::Terminal;

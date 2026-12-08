@@ -597,7 +597,7 @@ command = "claude-agent-acp"
     <li>An image is decoded at the size it is shown. A text file over 5 MB <span class="tag first">first value</span> opens read-only.</li>
     <li>The file tree loads a folder when it opens and watches only open folders.</li>
     <li>Closing a tab frees everything it held, including its agent or helper process, and a test counts it.</li>
-    <li>Test builds give the library a counting allocator, so a test reads the bytes one terminal holds.</li>
+    <li>A test reads the bytes one terminal holds from the library's own figure, and checks that dropping the terminal unmaps its pages, read from the system in a test process of its own. The library maps its pages itself, never through the allocator it is given.</li>
   </ol>
   <p>The task manager shows where memory goes while the app runs. It lists CPU and memory by window, workspace, pane and process: the process tree under each shell and agent, Chromium's processes, the app and the daemon. It opens in the app and as <code>gis top</code>.</p>
   <div class="tablewrap">

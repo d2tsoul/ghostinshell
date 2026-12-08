@@ -16,3 +16,6 @@ clap = "4.6"
 serde = "1.0.229"
 serde_json = "1.0.157"
 libc = "0.2.186"
+
+[profile.dev.package.libghostty-vt-sys]
+debug = false

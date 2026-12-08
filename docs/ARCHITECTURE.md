@@ -224,7 +224,7 @@ Rules a pull request is reviewed against:
 10. **An image is decoded at the size it is shown.** A text file over 5 MB (*first value*) opens read-only from a memory map.
 11. **The file tree loads children when a folder opens** and watches only open folders.
 12. **Closing a tab frees everything it held**: the terminal, both PTY file descriptors, the child process, the reader thread, the web view, the agent process, the helper process. A test counts them.
-13. **Test builds give libghostty-vt a counting allocator**, so a test reads the bytes one terminal holds.
+13. **A test reads the bytes one terminal holds** from libghostty-vt's own figure (`memory_usage`, resident bytes), and checks that dropping the terminal unmaps its pages, read from the system in a test process of its own. libghostty-vt maps its pages itself, never through the allocator it is given.
 
 The task manager shows where memory goes while the app runs: `usage.open` in the app and `gis top` list CPU and memory by window, workspace, pane and process, with the process tree under each shell and agent, Chromium's processes, the app and the daemon.
 
