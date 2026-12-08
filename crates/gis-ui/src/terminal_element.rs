@@ -1,0 +1,251 @@
+use std::mem;
+
+use gis_config::Rgb;
+use gpui_kit::{
+    App, Bounds, Element, ElementId, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
+    InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine, SharedString, Size,
+    StrikethroughStyle, Style, TextAlign, TextRun, TextSystem, UnderlineStyle, Window, fill, point,
+    px, relative, size,
+};
+
+use crate::terminal_grid::GridCell;
+use crate::terminal_view::TerminalView;
+
+/// Paints a `TerminalView`'s grid into all the space it is given, with
+/// GPUI's text system and glyph atlas: the theme's background, cell
+/// backgrounds, the cursor, then the text. It tells the view how many cells
+/// fit before it reads the grid.
+pub struct TerminalElement {
+    view: Entity<TerminalView>,
+}
+
+/// What one frame paints, built in prepaint. The view keeps the buffers
+/// between frames so they are reused.
+#[derive(Default)]
+pub struct PaintBuffers {
+    background: Hsla,
+    cell_height: Pixels,
+    quads: Vec<(Bounds<Pixels>, Hsla)>,
+    lines: Vec<(Point<Pixels>, ShapedLine)>,
+}
+
+impl TerminalElement {
+    pub fn new(view: Entity<TerminalView>) -> TerminalElement {
+        TerminalElement { view }
+    }
+}
+
+impl Element for TerminalElement {
+    type RequestLayoutState = ();
+    type PrepaintState = PaintBuffers;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> PaintBuffers {
+        let (font, font_size) = {
+            let view = self.view.read(cx);
+            (view.font().clone(), view.font_size())
+        };
+        let cell = cell_size(cx.text_system(), &font, font_size);
+        let cols = cells_in(bounds.size.width, cell.width);
+        let rows = cells_in(bounds.size.height, cell.height);
+        let mut buffers = self.view.update(cx, |view, _| {
+            view.fit(cols, rows);
+            mem::take(view.paint_buffers())
+        });
+        buffers.quads.clear();
+        buffers.lines.clear();
+        let view = self.view.read(cx);
+        let theme = &view.config().theme;
+        buffers.background = hsla(theme.background);
+        buffers.cell_height = cell.height;
+        if view.is_sized() {
+            let grid = view.grid();
+            let cursor = grid.cursor();
+            let at = |row: u16, col: u16| {
+                bounds.origin + point(cell.width * f32::from(col), cell.height * f32::from(row))
+            };
+            for row in 0..grid.rows() {
+                let mut col = 0;
+                while col < grid.cols() {
+                    let bg = grid.cell(row, col).bg;
+                    let start = col;
+                    while col < grid.cols() && grid.cell(row, col).bg == bg {
+                        col += 1;
+                    }
+                    if bg != theme.background {
+                        let width = cell.width * f32::from(col - start);
+                        buffers.quads.push((
+                            Bounds::new(at(row, start), size(width, cell.height)),
+                            hsla(bg),
+                        ));
+                    }
+                }
+            }
+            if let Some(cursor) = cursor {
+                buffers.quads.push((
+                    Bounds::new(at(cursor.row, cursor.col), cell),
+                    hsla(cursor.color),
+                ));
+            }
+            let look = |row: u16, col: u16| {
+                let mut cell = *grid.cell(row, col);
+                if cursor.is_some_and(|c| (c.row, c.col) == (row, col)) {
+                    cell.fg = theme.cursor_text;
+                }
+                cell
+            };
+            let text_system = window.text_system();
+            for row in 0..grid.rows() {
+                let mut col = 0;
+                while col < grid.cols() {
+                    let first = look(row, col);
+                    let start = col;
+                    col += 1;
+                    if !first.has_text() {
+                        continue;
+                    }
+                    while col < grid.cols() && {
+                        let next = look(row, col);
+                        next.has_text() && next.same_look(&first)
+                    } {
+                        col += 1;
+                    }
+                    let text = grid.span(row, start, col);
+                    if text.trim_start().is_empty() && !first.underline && !first.strikethrough {
+                        continue;
+                    }
+                    let run = text_run(&first, &font, text.len());
+                    let line = text_system.shape_line(
+                        SharedString::from(text.to_owned()),
+                        font_size,
+                        &[run],
+                        None,
+                    );
+                    buffers.lines.push((at(row, start), line));
+                }
+            }
+        }
+        buffers
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        buffers: &mut PaintBuffers,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.paint_quad(fill(bounds, buffers.background));
+        for (quad, colour) in &buffers.quads {
+            window.paint_quad(fill(*quad, *colour));
+        }
+        for (origin, line) in &buffers.lines {
+            // A glyph that cannot be drawn is left out; the rest of the line still is.
+            let _ = line.paint(
+                *origin,
+                buffers.cell_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        let buffers = mem::take(buffers);
+        self.view
+            .update(cx, |view, _| *view.paint_buffers() = buffers);
+    }
+}
+
+/// The size of one cell in `font`: the advance of `m` by the font's ascent
+/// and descent, rounded up to whole pixels.
+pub(crate) fn cell_size(text_system: &TextSystem, font: &Font, font_size: Pixels) -> Size<Pixels> {
+    let id = text_system.resolve_font(font);
+    let width = text_system
+        .advance(id, font_size, 'm')
+        .map(|advance| advance.width)
+        .unwrap_or(font_size * 0.6);
+    let height = (text_system.ascent(id, font_size) - text_system.descent(id, font_size)).ceil();
+    size(width, height)
+}
+
+/// How many whole cells of `cell` fit in `length`; 0 for no room.
+fn cells_in(length: Pixels, cell: Pixels) -> u16 {
+    let fit = (length / cell).floor();
+    if fit >= 1.0 { fit as u16 } else { 0 }
+}
+
+fn text_run(cell: &GridCell, font: &Font, len: usize) -> TextRun {
+    let color = if cell.faint {
+        hsla(cell.fg).opacity(0.5)
+    } else {
+        hsla(cell.fg)
+    };
+    TextRun {
+        len,
+        font: Font {
+            weight: if cell.bold {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            style: if cell.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            ..font.clone()
+        },
+        color,
+        background_color: None,
+        underline: cell.underline.then_some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(color),
+            wavy: false,
+        }),
+        strikethrough: cell.strikethrough.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(color),
+        }),
+    }
+}
+
+pub(crate) fn hsla(rgb: Rgb) -> Hsla {
+    Rgba {
+        r: f32::from(rgb.0) / 255.,
+        g: f32::from(rgb.1) / 255.,
+        b: f32::from(rgb.2) / 255.,
+        a: 1.,
+    }
+    .into()
+}

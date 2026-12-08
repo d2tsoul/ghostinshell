@@ -2297,7 +2297,12 @@ dependencies = [
 name = "gis-ui"
 version = "0.1.0"
 dependencies = [
+ "gis-config",
+ "gis-core",
+ "gis-proto",
+ "gis-term",
  "gpui-kit",
+ "serde_json",
 ]
 
 [[package]]
