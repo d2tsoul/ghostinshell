@@ -1,5 +1,6 @@
 //! GPUI views of the app.
 
+mod command_palette;
 #[cfg(test)]
 mod fake_daemon;
 mod hotkeys;
@@ -10,6 +11,7 @@ mod terminal_element;
 mod terminal_grid;
 mod terminal_view;
 
+pub use command_palette::{CommandPalette, PaletteEvent, TEXT_LIMIT};
 pub use reader::{DaemonInbox, FromDaemon, WAITING_LIMIT, read_daemon};
 pub use root_view::RootView;
 pub use startup::{open_app_window, startup_config, terminal_tab};
