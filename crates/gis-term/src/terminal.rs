@@ -58,6 +58,16 @@ impl Terminal {
         self.inner.resize(cols, rows, 0, 0)
     }
 
+    /// The cursor's cell, column then row, counted from 0 at the top left.
+    pub fn cursor(&self) -> Result<(u16, u16), Error> {
+        Ok((self.inner.cursor_x()?, self.inner.cursor_y()?))
+    }
+
+    /// The libghostty-vt terminal, for the key encoder to read its modes.
+    pub(crate) fn vt(&self) -> &libghostty_vt::Terminal<'static> {
+        &self.inner
+    }
+
     /// Fills `state` with the visible rows and cursor, in place, and returns
     /// what it now holds.
     pub fn update_render_state<'alloc, 's>(

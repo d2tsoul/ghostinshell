@@ -1,0 +1,412 @@
+use libghostty_vt::Error;
+use libghostty_vt::key::{Action, Encoder, Event, Key, Mods};
+
+use crate::Terminal;
+
+/// One key pressed, as GPUI reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyPress<'a> {
+    /// GPUI's name for the key: `a`, `enter`, `up`, `f5`, `space`.
+    pub key: &'a str,
+    /// The text the key types in the current layout, such as `a` or `A`.
+    pub text: Option<&'a str>,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub cmd: bool,
+    /// The key is held and the system repeats it.
+    pub repeat: bool,
+}
+
+/// Turns key presses into the bytes a shell reads, in a terminal's modes.
+/// It keeps one libghostty-vt encoder and one event and reuses them: a key
+/// allocates only the event's copy of its text.
+pub struct KeyEncoder {
+    encoder: Encoder<'static>,
+    event: Event<'static>,
+}
+
+impl KeyEncoder {
+    pub fn new() -> Result<KeyEncoder, Error> {
+        Ok(KeyEncoder {
+            encoder: Encoder::new()?,
+            event: Event::new()?,
+        })
+    }
+
+    /// Appends to `out` what `press` sends in `terminal`'s current modes,
+    /// Kitty keyboard protocol included; nothing for a key that sends nothing,
+    /// such as a modifier alone or an unknown key without text.
+    pub fn encode(
+        &mut self,
+        terminal: &Terminal,
+        press: &KeyPress<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.encoder.set_options_from_terminal(terminal.vt());
+        let (key, unshifted) = key_of(press.key);
+        let mut mods = Mods::empty();
+        mods.set(Mods::CTRL, press.ctrl);
+        mods.set(Mods::ALT, press.alt);
+        mods.set(Mods::SHIFT, press.shift);
+        mods.set(Mods::SUPER, press.cmd);
+        // The encoder wants the text a layout types, never a control
+        // character or a macOS function key's private-use character, and a
+        // modifier types none.
+        let is_modifier = matches!(
+            key,
+            Key::ShiftLeft | Key::ControlLeft | Key::AltLeft | Key::MetaLeft | Key::Fn
+        );
+        let text = press.text.filter(|text| {
+            !is_modifier && !text.chars().any(|c| c.is_control() || is_private_use(c))
+        });
+        let consumed = if press.shift && text.is_some() {
+            Mods::SHIFT
+        } else {
+            Mods::empty()
+        };
+        self.event
+            .set_action(if press.repeat {
+                Action::Repeat
+            } else {
+                Action::Press
+            })
+            .set_key(key)
+            .set_mods(mods)
+            .set_consumed_mods(consumed)
+            .set_unshifted_codepoint(unshifted.unwrap_or('\0'))
+            .set_utf8(text);
+        self.encoder.encode_to_vec(&self.event, out)
+    }
+}
+
+fn is_private_use(c: char) -> bool {
+    ('\u{E000}'..='\u{F8FF}').contains(&c)
+}
+
+/// The key GPUI names `name`, with the character it types unshifted, if any.
+fn key_of(name: &str) -> (Key, Option<char>) {
+    let key = match name {
+        "enter" => Key::Enter,
+        "escape" => Key::Escape,
+        "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "insert" => Key::Insert,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "up" => Key::ArrowUp,
+        "down" => Key::ArrowDown,
+        "left" => Key::ArrowLeft,
+        "right" => Key::ArrowRight,
+        "space" => return (Key::Space, Some(' ')),
+        "shift" => Key::ShiftLeft,
+        "control" => Key::ControlLeft,
+        "alt" => Key::AltLeft,
+        "platform" => Key::MetaLeft,
+        "function" => Key::Fn,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        "f13" => Key::F13,
+        "f14" => Key::F14,
+        "f15" => Key::F15,
+        "f16" => Key::F16,
+        "f17" => Key::F17,
+        "f18" => Key::F18,
+        "f19" => Key::F19,
+        "f20" => Key::F20,
+        "f21" => Key::F21,
+        "f22" => Key::F22,
+        "f23" => Key::F23,
+        "f24" => Key::F24,
+        _ => {
+            let mut chars = name.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c), None) => (key_of_char(c), Some(c)),
+                _ => (Key::Unidentified, None),
+            };
+        }
+    };
+    (key, None)
+}
+
+/// The key of a US layout that types `c` unshifted.
+fn key_of_char(c: char) -> Key {
+    const LETTERS: [Key; 26] = [
+        Key::A,
+        Key::B,
+        Key::C,
+        Key::D,
+        Key::E,
+        Key::F,
+        Key::G,
+        Key::H,
+        Key::I,
+        Key::J,
+        Key::K,
+        Key::L,
+        Key::M,
+        Key::N,
+        Key::O,
+        Key::P,
+        Key::Q,
+        Key::R,
+        Key::S,
+        Key::T,
+        Key::U,
+        Key::V,
+        Key::W,
+        Key::X,
+        Key::Y,
+        Key::Z,
+    ];
+    const DIGITS: [Key; 10] = [
+        Key::Digit0,
+        Key::Digit1,
+        Key::Digit2,
+        Key::Digit3,
+        Key::Digit4,
+        Key::Digit5,
+        Key::Digit6,
+        Key::Digit7,
+        Key::Digit8,
+        Key::Digit9,
+    ];
+    match c {
+        'a'..='z' => LETTERS[usize::from(c as u8 - b'a')],
+        '0'..='9' => DIGITS[usize::from(c as u8 - b'0')],
+        '`' => Key::Backquote,
+        '-' => Key::Minus,
+        '=' => Key::Equal,
+        '[' => Key::BracketLeft,
+        ']' => Key::BracketRight,
+        '\\' => Key::Backslash,
+        ';' => Key::Semicolon,
+        '\'' => Key::Quote,
+        ',' => Key::Comma,
+        '.' => Key::Period,
+        '/' => Key::Slash,
+        _ => Key::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KeyEncoder, KeyPress};
+    use crate::Terminal;
+
+    fn press(key: &str) -> KeyPress<'_> {
+        KeyPress {
+            key,
+            ..KeyPress::default()
+        }
+    }
+
+    fn typed<'a>(key: &'a str, text: &'a str) -> KeyPress<'a> {
+        KeyPress {
+            text: Some(text),
+            ..press(key)
+        }
+    }
+
+    fn encode(encoder: &mut KeyEncoder, terminal: &Terminal, press: KeyPress<'_>) -> Vec<u8> {
+        let mut out = Vec::new();
+        encoder.encode(terminal, &press, &mut out).unwrap();
+        out
+    }
+
+    fn fresh() -> (KeyEncoder, Terminal) {
+        (
+            KeyEncoder::new().unwrap(),
+            Terminal::new(80, 24, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn criterion_1_letters_enter_ctrl_c_and_up() {
+        let (mut encoder, terminal) = fresh();
+        let ctrl_c = KeyPress {
+            ctrl: true,
+            ..press("c")
+        };
+        let bytes: Vec<Vec<u8>> = [typed("a", "a"), press("enter"), ctrl_c, press("up")]
+            .into_iter()
+            .map(|press| encode(&mut encoder, &terminal, press))
+            .collect();
+        assert_eq!(bytes, [&b"a"[..], b"\r", b"\x03", b"\x1b[A"]);
+    }
+
+    #[test]
+    fn criterion_2_up_follows_cursor_key_application_mode() {
+        let (mut encoder, mut terminal) = fresh();
+        terminal.write(b"\x1b[?1h");
+        assert_eq!(encode(&mut encoder, &terminal, press("up")), b"\x1bOA");
+        terminal.write(b"\x1b[?1l");
+        assert_eq!(encode(&mut encoder, &terminal, press("up")), b"\x1b[A");
+    }
+
+    #[test]
+    fn criterion_3_escape_follows_the_kitty_keyboard_protocol() {
+        let (mut encoder, mut terminal) = fresh();
+        terminal.write(b"\x1b[>1u");
+        assert_eq!(
+            encode(&mut encoder, &terminal, press("escape")),
+            b"\x1b[27u"
+        );
+        terminal.write(b"\x1b[<u");
+        assert_eq!(encode(&mut encoder, &terminal, press("escape")), b"\x1b");
+    }
+
+    #[test]
+    fn encode_appends_to_what_out_holds() {
+        let (mut encoder, terminal) = fresh();
+        let mut out = b"x".to_vec();
+        encoder
+            .encode(&terminal, &typed("a", "a"), &mut out)
+            .unwrap();
+        encoder.encode(&terminal, &press("up"), &mut out).unwrap();
+        assert_eq!(out, b"xa\x1b[A");
+    }
+
+    #[test]
+    fn shift_alt_and_ctrl_combinations() {
+        let (mut encoder, terminal) = fresh();
+        let shift_a = KeyPress {
+            shift: true,
+            ..typed("a", "A")
+        };
+        let shift_up = KeyPress {
+            shift: true,
+            ..press("up")
+        };
+        let alt_left = KeyPress {
+            alt: true,
+            ..press("left")
+        };
+        let ctrl_enter = KeyPress {
+            ctrl: true,
+            ..press("enter")
+        };
+        let shift_tab = KeyPress {
+            shift: true,
+            ..press("tab")
+        };
+        let cases: [(KeyPress, &[u8]); 5] = [
+            (shift_a, b"A"),
+            (shift_up, b"\x1b[1;2A"),
+            (alt_left, b"\x1b[1;3D"),
+            (ctrl_enter, b"\x1b[27;5;13~"),
+            (shift_tab, b"\x1b[Z"),
+        ];
+        for (press, expected) in cases {
+            assert_eq!(
+                encode(&mut encoder, &terminal, press),
+                expected,
+                "{press:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_keys_and_editing_keys() {
+        let (mut encoder, terminal) = fresh();
+        let cases: [(&str, &[u8]); 8] = [
+            ("f1", b"\x1bOP"),
+            ("f5", b"\x1b[15~"),
+            ("f12", b"\x1b[24~"),
+            ("backspace", b"\x7f"),
+            ("delete", b"\x1b[3~"),
+            ("home", b"\x1b[H"),
+            ("pagedown", b"\x1b[6~"),
+            ("tab", b"\t"),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                encode(&mut encoder, &terminal, press(key)),
+                expected,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_that_send_nothing() {
+        let (mut encoder, terminal) = fresh();
+        for key in [
+            "a", "shift", "control", "alt", "platform", "function", "f35", "",
+        ] {
+            assert_eq!(encode(&mut encoder, &terminal, press(key)), b"", "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_modifier_alone_sends_nothing_even_with_text() {
+        let (mut encoder, terminal) = fresh();
+        for key in ["shift", "control", "alt", "platform", "function"] {
+            assert_eq!(
+                encode(&mut encoder, &terminal, typed(key, key)),
+                b"",
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_goes_out_whole_whatever_the_key() {
+        let (mut encoder, terminal) = fresh();
+        let cases = [
+            typed("é", "é"),
+            typed("1", "!"),
+            typed("", "👍"),
+            typed("unknown-key", "日本"),
+            typed("a", "a\u{301}"),
+        ];
+        for press in cases {
+            let text = press.text.unwrap();
+            assert_eq!(
+                encode(&mut encoder, &terminal, press),
+                text.as_bytes(),
+                "{press:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_text_is_left_to_the_key() {
+        let (mut encoder, terminal) = fresh();
+        assert_eq!(encode(&mut encoder, &terminal, typed("enter", "\n")), b"\r");
+        assert_eq!(
+            encode(&mut encoder, &terminal, typed("up", "\u{F700}")),
+            b"\x1b[A"
+        );
+    }
+
+    #[test]
+    fn a_repeat_sends_again_and_kitty_reports_it_as_a_repeat() {
+        let (mut encoder, mut terminal) = fresh();
+        let held = KeyPress {
+            repeat: true,
+            ..typed("a", "a")
+        };
+        assert_eq!(encode(&mut encoder, &terminal, held), b"a");
+        terminal.write(b"\x1b[>11u");
+        assert_eq!(encode(&mut encoder, &terminal, held), b"\x1b[97;1:2u");
+        let pressed = KeyPress {
+            repeat: false,
+            ..held
+        };
+        assert_eq!(encode(&mut encoder, &terminal, pressed), b"\x1b[97u");
+    }
+}
