@@ -16,7 +16,7 @@ use crate::terminal_element::hsla;
 /// The sidebar's width. *First value.*
 pub(crate) const SIDEBAR_WIDTH: f32 = 200.;
 /// A row's height: three lines. *First value.*
-pub(crate) const ROW_HEIGHT: f32 = 60.;
+const ROW_HEIGHT: f32 = 60.;
 const LINE_HEIGHT: f32 = 18.;
 const TEXT_SIZE: f32 = 13.;
 
