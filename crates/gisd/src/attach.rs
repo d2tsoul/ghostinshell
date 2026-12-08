@@ -1,5 +1,5 @@
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, Write};
+use std::collections::HashMap;
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -20,12 +20,10 @@ type Writer = Arc<Mutex<UnixStream>>;
 /// client once it is detached.
 type Subscription = Arc<Mutex<Option<u64>>>;
 
-/// What one connection is attached to and has typed. Dropping it detaches
-/// every tab.
+/// What one connection is attached to. Dropping it detaches every tab.
 pub struct Connection {
     writer: Writer,
     attached: HashMap<u64, Attachment>,
-    inputs: HashMap<u64, Arc<Mutex<Pending>>>,
 }
 
 struct Attachment {
@@ -33,20 +31,11 @@ struct Attachment {
     subscription: Subscription,
 }
 
-/// Input for one tab not yet written. `writing` holds while a thread writes
-/// it; that thread ends when the queue is empty.
-#[derive(Default)]
-struct Pending {
-    queue: VecDeque<Vec<u8>>,
-    writing: bool,
-}
-
 impl Connection {
     pub fn new(stream: UnixStream) -> Connection {
         Connection {
             writer: Arc::new(Mutex::new(stream)),
             attached: HashMap::new(),
-            inputs: HashMap::new(),
         }
     }
 
@@ -150,24 +139,14 @@ impl Connection {
         Frame { tab, bytes }.write_to(&mut *stream)
     }
 
-    /// Queues input for the tab. A thread writes it, so a program that reads
-    /// no input stalls only its own tab's input.
-    pub fn input(&mut self, daemon: &Daemon, tab: u64, bytes: Vec<u8>) -> io::Result<()> {
+    /// Types into the tab. This never waits for the program: input it has
+    /// not read waits in the session up to its limit, and what is typed past
+    /// that limit, or for a program that is gone, is dropped.
+    pub fn input(&self, daemon: &Daemon, tab: u64, bytes: &[u8]) -> io::Result<()> {
         let Some(session) = daemon.session(TabId(tab)) else {
             return self.gone(tab);
         };
-        self.inputs.retain(|_, pending| lock(pending).writing);
-        let pending = Arc::clone(self.inputs.entry(tab).or_default());
-        let mut queued = lock(&pending);
-        queued.queue.push_back(bytes);
-        if !queued.writing {
-            let session = Arc::downgrade(&session);
-            let writer = Arc::clone(&pending);
-            thread::Builder::new()
-                .name(format!("gisd-input-{tab}"))
-                .spawn(move || write_input(&session, &writer))?;
-            queued.writing = true;
-        }
+        let _ = session.write_input(bytes);
         Ok(())
     }
 
@@ -277,32 +256,6 @@ enum Again {
     /// The session is gone, or ended without an exit status.
     Ended,
     Detached,
-}
-
-/// Writes queued input until the queue is empty, holding the session only
-/// between writes, so closing the tab ends a program that reads no input.
-/// Input for a program that is gone is dropped.
-fn write_input(session: &Weak<Session>, pending: &Mutex<Pending>) {
-    loop {
-        let bytes = {
-            let mut pending = lock(pending);
-            let Some(bytes) = pending.queue.pop_front() else {
-                pending.writing = false;
-                return;
-            };
-            bytes
-        };
-        let written = session
-            .upgrade()
-            .map(|session| session.input())
-            .is_some_and(|mut input| input.write_all(&bytes).is_ok());
-        if !written {
-            let mut pending = lock(pending);
-            pending.queue.clear();
-            pending.writing = false;
-            return;
-        }
-    }
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

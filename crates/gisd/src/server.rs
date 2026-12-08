@@ -51,7 +51,7 @@ fn read_until_closed(
         let message = match incoming {
             Incoming::Message(message) => message,
             Incoming::Frame(frame) => {
-                connection.input(daemon, frame.tab, frame.bytes)?;
+                connection.input(daemon, frame.tab, &frame.bytes)?;
                 continue;
             }
         };

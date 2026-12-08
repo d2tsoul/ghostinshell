@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -26,7 +27,8 @@ pub struct Session {
     terminal: Arc<Mutex<Terminal>>,
     input: PtyInput,
     reader: Option<JoinHandle<()>>,
-    /// Dropped to stop the reader, which polls the other end.
+    /// Dropped to stop the reader, which polls the other end; a byte
+    /// written to it wakes the reader to write waiting input.
     stop: Option<UnixStream>,
     pid: u32,
     subscribers: Arc<Mutex<Subscribers>>,
@@ -35,6 +37,11 @@ pub struct Session {
 /// How many output chunks, each at most 64 KB, a subscriber's queue holds
 /// before the subscriber is dropped: at most 4 MB.
 const QUEUE: usize = 64;
+
+/// How many typed bytes wait for a program that reads no input. Bytes typed
+/// while that many wait are dropped: the program gets the bytes typed first,
+/// in order, and loses the later ones.
+const INPUT_LIMIT: usize = 4 << 20;
 
 /// The queues of everyone subscribed to a session's output.
 #[derive(Default)]
@@ -58,13 +65,19 @@ impl Session {
         let mut terminal = Terminal::new(cols, rows, scrollback_limit).map_err(io::Error::other)?;
         let pty = Pty::spawn(program, args, cwd, env, cols, rows)?;
         let pid = pty.pid();
-        let input = PtyInput(Arc::new(Mutex::new(pty.writer()?)));
+        let input = PtyInput(Arc::new(Mutex::new(Input {
+            writer: pty.writer()?,
+            waiting: VecDeque::new(),
+        })));
         terminal
             .set_pty_writer(input.clone())
             .map_err(io::Error::other)?;
         let output = pty.reader()?;
         let master = pty.master_fd()?;
+        set_nonblocking(master)?;
         let (stop, stopped) = UnixStream::pair()?;
+        stop.set_nonblocking(true)?;
+        stopped.set_nonblocking(true)?;
 
         let pty = Arc::new(Mutex::new(pty));
         let terminal = Arc::new(Mutex::new(terminal));
@@ -75,6 +88,7 @@ impl Session {
                 terminal: Arc::clone(&terminal),
                 pty: Arc::clone(&pty),
                 subscribers: Arc::clone(&subscribers),
+                input: input.clone(),
             };
             thread::Builder::new()
                 .name(format!("gis-term-reader-{pid}"))
@@ -92,14 +106,27 @@ impl Session {
         Ok((session, receiver))
     }
 
+    /// Writes typed input without waiting for the program to read it. What
+    /// the PTY has no room for waits, up to `INPUT_LIMIT` bytes, and the
+    /// reader thread writes it as the program reads; the rest is dropped.
     pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
-        lock(&self.input.0).write_all(bytes)
-    }
-
-    /// The PTY's input, for a writer that must not keep the session alive
-    /// while a program that reads nothing holds its write.
-    pub fn input(&self) -> impl Write + Send + use<> {
-        self.input.clone()
+        let mut input = lock(&self.input.0);
+        let idle = input.waiting.is_empty();
+        let written = if idle {
+            write_now(&mut input.writer, bytes)?
+        } else {
+            0
+        };
+        let room = INPUT_LIMIT.saturating_sub(input.waiting.len());
+        let rest = &bytes[written..];
+        input.waiting.extend(&rest[..rest.len().min(room)]);
+        let wake = idle && !input.waiting.is_empty();
+        drop(input);
+        if wake && let Some(mut stop) = self.stop.as_ref() {
+            // Full only when a wake is already pending.
+            let _ = stop.write(&[0]);
+        }
+        Ok(())
     }
 
     /// The visible screen as bytes and a queue of every later `Output`,
@@ -179,18 +206,49 @@ impl Drop for Session {
     }
 }
 
-/// The PTY's input, shared by `write_input` and the terminal's answers to
-/// queries.
+/// The PTY's input, shared by `write_input`, the reader thread and the
+/// terminal's answers to queries. The master is non-blocking, so no write
+/// here waits for the program, and the lock is held only while writing what
+/// the PTY takes at once.
 #[derive(Clone)]
-struct PtyInput(Arc<Mutex<Box<dyn Write + Send>>>);
+struct PtyInput(Arc<Mutex<Input>>);
 
+struct Input {
+    writer: Box<dyn Write + Send>,
+    /// Typed bytes the PTY had no room for yet, at most `INPUT_LIMIT`.
+    waiting: VecDeque<u8>,
+}
+
+impl Input {
+    /// Writes the waiting input the PTY has room for. Input for a program
+    /// whose PTY fails is dropped.
+    fn write_waiting(&mut self) {
+        loop {
+            let (front, _) = self.waiting.as_slices();
+            match write_now(&mut self.writer, front) {
+                Ok(0) => break,
+                Ok(n) => drop(self.waiting.drain(..n)),
+                Err(_) => self.waiting.clear(),
+            }
+        }
+        if self.waiting.is_empty() {
+            self.waiting = VecDeque::new();
+        }
+    }
+}
+
+/// The terminal's answers to queries, written while the reader thread holds
+/// the terminal, so they never wait: they go ahead of typed input that
+/// waits, and what of an answer the PTY has no room for is dropped. A
+/// program that leaves its input unread while it asks gets no answer.
 impl Write for PtyInput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        lock(&self.0).write(bytes)
+        write_now(&mut lock(&self.0).writer, bytes)?;
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        lock(&self.0).flush()
+        Ok(())
     }
 }
 
@@ -199,10 +257,12 @@ struct Shared {
     terminal: Arc<Mutex<Terminal>>,
     pty: Arc<Mutex<Pty>>,
     subscribers: Arc<Mutex<Subscribers>>,
+    input: PtyInput,
 }
 
-/// Reads `output` into the terminal and to every subscriber until it ends
-/// or `stop`'s other end is dropped, then reaps the child.
+/// Reads `output` into the terminal and to every subscriber, and writes
+/// waiting input as the PTY has room, until the output ends or `stop`'s
+/// other end is dropped; then reaps the child.
 fn read_until_exit(
     mut output: Box<dyn Read + Send>,
     master: RawFd,
@@ -218,14 +278,26 @@ fn read_until_exit(
         revents: 0,
     });
     loop {
+        let waiting = !lock(&shared.input.0).waiting.is_empty();
+        fds[0].events = if waiting {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
         if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
         }
-        if fds[1].revents != 0 {
+        if fds[1].revents != 0 && !woken(stop) {
             break;
+        }
+        if fds[0].revents & libc::POLLOUT != 0 {
+            lock(&shared.input.0).write_waiting();
+        }
+        if fds[0].revents & !libc::POLLOUT == 0 {
+            continue;
         }
         match output.read(&mut buffer) {
             Ok(0) => break,
@@ -241,7 +313,11 @@ fn read_until_exit(
                 drop(terminal);
                 let _ = events.send(SessionEvent::Output(bytes.to_vec()));
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) => {}
             Err(_) => break,
         }
     }
@@ -258,6 +334,46 @@ fn read_until_exit(
     if let Some(status) = status {
         let _ = events.send(SessionEvent::Exited(status));
     }
+}
+
+/// Writes as much of `bytes` as the PTY takes now and says how much.
+fn write_now(writer: &mut impl Write, bytes: &[u8]) -> io::Result<usize> {
+    let mut written = 0;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(written)
+}
+
+/// Reads the wake bytes on `stop`: true when woken, false when its other
+/// end is gone.
+fn woken(mut stop: &UnixStream) -> bool {
+    let mut bytes = [0; 64];
+    loop {
+        match stop.read(&mut bytes) {
+            Ok(0) => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Sets `O_NONBLOCK` on `fd`'s open file, which the PTY's reader and writer
+/// share: portable-pty duplicates them from the master.
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

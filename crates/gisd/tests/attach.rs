@@ -491,7 +491,7 @@ fn a_query_behind_stuck_input_stalls_nothing() {
         }
     }
 
-    let mut second = gisd.connect();
+    let second = gisd.connect();
     within_2_seconds("a second attach's screen", || {
         second.send(ClientMessage::Attach {
             tab,
