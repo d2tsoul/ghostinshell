@@ -449,7 +449,7 @@ impl EntityInputHandler for CommandPalette {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use gis_config::Theme;
+    use gis_config::{Config, Theme};
     use gis_core::actions::{CATALOG, find};
     use gpui_kit::test::TestInput;
     use gpui_kit::{
@@ -491,7 +491,7 @@ pub(crate) mod tests {
     fn host(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Host>) {
         let size = window_size(80, 24, cx);
         let opening = cx.update(|cx| {
-            open_app_window(Some(size), cx, |window, cx| {
+            open_app_window(Some(size), &Config::default(), cx, |window, cx| {
                 cx.new(|cx| {
                     let before = cx.focus_handle();
                     window.focus(&before, cx);

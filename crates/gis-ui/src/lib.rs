@@ -2,6 +2,7 @@
 
 mod action;
 mod background_image;
+mod chrome;
 mod command_palette;
 #[cfg(test)]
 mod fake_daemon;
@@ -18,6 +19,7 @@ mod terminal_view;
 mod workspace_view;
 
 pub use action::RunAction;
+pub use chrome::{ChromeColors, window_background};
 pub use command_palette::{CommandPalette, PaletteEvent, TEXT_LIMIT};
 pub use pane_view::PaneView;
 pub use reader::{DaemonInbox, FromDaemon, WAITING_LIMIT, read_daemon};

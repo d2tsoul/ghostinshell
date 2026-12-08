@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use gis_config::Theme;
 use gis_core::tree::{Tree, WorkspaceId};
 use gpui_kit::{
-    Context, Div, EventEmitter, IntoElement, MouseButton, MouseDownEvent, Render, ScrollStrategy,
-    SharedString, StyledText, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    Context, Div, EventEmitter, Hsla, IntoElement, MouseButton, MouseDownEvent, Render,
+    ScrollStrategy, SharedString, StyledText, UniformListScrollHandle, Window, div, prelude::*, px,
+    uniform_list,
 };
 
 use crate::action::RunAction;
+use crate::chrome::ChromeColors;
 use crate::root_view::selected;
 use crate::terminal_element::hsla;
 
@@ -92,6 +94,8 @@ fn plain(text: &str) -> SharedString {
 /// The window's left column: a row per workspace in a list that lays out
 /// only the rows on screen. A mouse down on a row emits `workspace.select`
 /// for it and changes nothing here; the next tree does. Rows take no focus.
+/// The column and the selected row take `ChromeColors`, the tint laid over
+/// the column, under the rows.
 pub struct Sidebar {
     theme: Theme,
     rows: Vec<SidebarRow>,
@@ -154,7 +158,7 @@ impl Sidebar {
         drawn
     }
 
-    fn row(&mut self, at: usize, cx: &mut Context<Self>) -> Div {
+    fn row(&mut self, at: usize, selected_row: Hsla, cx: &mut Context<Self>) -> Div {
         let row = &self.rows[at];
         let id = row.workspace;
         #[cfg(test)]
@@ -179,9 +183,7 @@ impl Sidebar {
             .w_full()
             .px_2()
             .overflow_hidden()
-            .when(row.selected, |row| {
-                row.bg(hsla(self.theme.sidebar_selected))
-            })
+            .when(row.selected, |row| row.bg(selected_row))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _: &MouseDownEvent, _, cx| {
@@ -212,8 +214,11 @@ impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         self.drawn.clear();
-        let rows = cx.processor(|sidebar: &mut Sidebar, range: Range<usize>, _, cx| {
-            range.map(|at| sidebar.row(at, cx)).collect::<Vec<_>>()
+        let colours = *cx.global::<ChromeColors>();
+        let rows = cx.processor(move |sidebar: &mut Sidebar, range: Range<usize>, _, cx| {
+            range
+                .map(|at| sidebar.row(at, colours.selected_row, cx))
+                .collect::<Vec<_>>()
         });
         div()
             .debug_selector(|| "sidebar".to_owned())
@@ -221,14 +226,16 @@ impl Render for Sidebar {
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .overflow_hidden()
-            .bg(hsla(self.theme.sidebar_background))
+            .bg(colours.sidebar)
             .text_color(hsla(self.theme.sidebar_text))
             .text_size(px(TEXT_SIZE))
             .line_height(px(LINE_HEIGHT))
             .child(
-                uniform_list("sidebar-rows", self.rows.len(), rows)
-                    .track_scroll(&self.scroll)
-                    .size_full(),
+                div().size_full().when_some(colours.tint, Div::bg).child(
+                    uniform_list("sidebar-rows", self.rows.len(), rows)
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                ),
             )
     }
 }

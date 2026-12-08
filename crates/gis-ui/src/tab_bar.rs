@@ -5,13 +5,14 @@ use gpui_kit::{
 };
 
 use crate::action::RunAction;
+use crate::chrome::ChromeColors;
 use crate::terminal_element::hsla;
 
 /// The height of a pane's tab bar.
 pub(crate) const TAB_BAR_HEIGHT: f32 = 24.;
 
-/// A pane's tabs, one entry each in the tree's order, the active one in
-/// `tab_active`. Made once per tree: drawing it clones each title, a
+/// A pane's tabs, one entry each in the tree's order, on the strip of
+/// `ChromeColors`, the active one in its `active_tab`. Made once per tree: drawing it clones each title, a
 /// reference count.
 pub struct TabBar {
     entries: Vec<(TabId, SharedString)>,
@@ -41,12 +42,13 @@ impl TabBar {
     /// The strip, drawn by view `V`: a mouse down on an entry emits
     /// `tab.select` for its tab.
     pub fn render<V: EventEmitter<RunAction>>(&self, theme: &Theme, cx: &mut Context<V>) -> Div {
+        let colours = *cx.global::<ChromeColors>();
         div()
             .flex()
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .overflow_hidden()
-            .bg(hsla(theme.tab_bar_background))
+            .bg(colours.strip)
             .text_color(hsla(theme.tab_text))
             .children(self.entries.iter().map(|(id, title)| {
                 let id = *id;
@@ -55,7 +57,7 @@ impl TabBar {
                     .flex()
                     .items_center()
                     .px_2()
-                    .when(id == self.active, |entry| entry.bg(hsla(theme.tab_active)))
+                    .when(id == self.active, |entry| entry.bg(colours.active_tab))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |_, _: &MouseDownEvent, _, cx| {

@@ -23,7 +23,7 @@ fn main() {
     }
 
     gpui_kit::application().run(move |cx| {
-        let window = gis_ui::open_app_window(None, cx, |_, cx| {
+        let window = gis_ui::open_app_window(None, &config.clone(), cx, |_, cx| {
             cx.new(|cx| match connected {
                 Ok((writer, tab, inbox)) => RootView::new(config, writer, tab, inbox, cx),
                 Err(error) => RootView::failed(config, error),

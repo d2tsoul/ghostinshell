@@ -1,12 +1,18 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gis_config::{Config, config_dir, load_config};
 use gis_core::tree::{TabId, Tree};
 use gis_proto::{Client, ClientError};
+use gpui_kit::base::Root;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Entity, Global, KeyBinding, NoAction, Pixels, Render, Size, Task,
-    Window, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, AppContext, Bounds, Entity, Global, KeyBinding, NoAction, Pixels, Render,
+    Size, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    transparent_black,
 };
 use serde_json::{Map, Value};
 
+use crate::chrome::window_background;
 use crate::{command_palette, terminal_view};
 
 /// The config the app runs on: the file read once at start, or on an error
@@ -26,12 +32,13 @@ impl Global for AppKeys {}
 /// Opens a window as the app does, for the app and its tests: gpui-kit's
 /// window, whose `Root` gives the theme, the rem size, the border and the
 /// host for dialogs and toasts, around the view `build` makes, sized `size`
-/// or as GPUI chooses. The first call in an `App` initializes gpui-kit and
+/// or as GPUI chooses, on `config`'s `window_background`. The first call in an `App` initializes gpui-kit and
 /// gives a focused terminal the keys `Root` binds: tab and shift-tab, which
 /// move focus, and the copy key, which copies `Root`'s text selection. In
 /// the command palette no binding takes them. Elsewhere `Root` keeps them.
 pub fn open_app_window<V: Render>(
     size: Option<Size<Pixels>>,
+    config: &Config,
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<V>)>> {
@@ -52,9 +59,33 @@ pub fn open_app_window<V: Render>(
                 size,
             })
         }),
+        window_background: window_background(config),
         ..WindowOptions::default()
     };
-    gpui_kit::open_window(options, cx, build)
+    let clear = options.window_background != WindowBackgroundAppearance::Opaque;
+    // `gpui_kit::open_window`, with `Root` built clear when the desktop
+    // shows through: its surface is otherwise filled with gpui-component's
+    // theme background, and the window draws its first frame as it opens.
+    let built = Rc::new(RefCell::new(None));
+    let opening = cx.open_window(options, {
+        let built = Rc::clone(&built);
+        move |window, cx| {
+            let view = build(window, cx);
+            *built.borrow_mut() = Some(view.clone());
+            cx.new(|cx| {
+                let root = Root::new(view, window, cx);
+                match clear {
+                    true => root.bg(transparent_black()),
+                    false => root,
+                }
+            })
+        }
+    });
+    cx.spawn(async move |_| {
+        let window = opening.await?;
+        let view = built.borrow_mut().take().expect("open_window ran build");
+        Ok((window.into(), view))
+    })
 }
 
 /// The key gpui-base's `Root` copies with on this platform.
@@ -133,7 +164,7 @@ pub(crate) mod tests {
         let inbox = read_daemon(client).unwrap();
         let size = pane_window_size(80, 24, cx);
         let opening = cx.update(|cx| {
-            open_app_window(Some(size), cx, move |_, cx| {
+            open_app_window(Some(size), &config.clone(), cx, move |_, cx| {
                 cx.new(|cx| RootView::new(config, writer, TabId(3), inbox, cx))
             })
         });
@@ -306,7 +337,7 @@ pub(crate) mod tests {
             |cx: &mut TestAppContext| cx.update(|cx| cx.key_bindings().borrow().bindings().len());
         let once = bindings(cx);
         let opening = cx.update(|cx| {
-            open_app_window(None, cx, |_, cx| {
+            open_app_window(None, &Config::default(), cx, |_, cx| {
                 cx.new(|_| RootView::failed(Config::default(), "no gisd".into()))
             })
         });
