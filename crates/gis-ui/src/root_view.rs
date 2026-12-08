@@ -21,11 +21,13 @@ use serde_json::{Map, Value};
 
 use crate::action::RunAction;
 use crate::background_image::BackgroundImage;
+use crate::chrome::ChromeColors;
 use crate::command_palette::{CommandPalette, PaletteEvent};
 use crate::hotkeys::{Route, catalog_keymap, route, stroke_text};
 use crate::pane_view::PaneView;
 use crate::reader::{DaemonInbox, FromDaemon};
 use crate::sidebar::{Sidebar, home_folder, sidebar_rows};
+use crate::terminal_element::hsla;
 use crate::terminal_view::{Feed, TerminalView, WRITE_TIMEOUT};
 use crate::workspace_view::{WorkspaceView, panes_on_screen};
 
@@ -39,6 +41,7 @@ const SENT_LIMIT: usize = 64;
 /// no connection.
 pub struct RootView {
     config: Config,
+    chrome: ChromeColors,
     connection: Option<Connection>,
     /// Why there is no terminal, or why the connection ended.
     message: Option<SharedString>,
@@ -166,7 +169,9 @@ impl RootView {
             actions: None,
             _reading: reading,
         };
-        RootView::with(config, Some(connection), None)
+        let root = RootView::with(config, Some(connection), None);
+        cx.set_global(root.chrome);
+        root
     }
 
     /// Shows `error`: why the app has no connection to `gisd`.
@@ -181,6 +186,7 @@ impl RootView {
     ) -> RootView {
         let key = find("workspace.new").and_then(|action| action.key);
         RootView {
+            chrome: ChromeColors::new(&config.theme, &config),
             config,
             connection,
             message,
@@ -670,7 +676,14 @@ impl Render for RootView {
         let text = text.map(|text| {
             let text = StyledText::new(text);
             self.drawn = text.layout().clone();
-            div().p_4().child(text)
+            div()
+                .p_4()
+                .when_some(self.chrome.floor, |text, floor| {
+                    text.size_full()
+                        .bg(floor)
+                        .text_color(hsla(self.config.theme.foreground))
+                })
+                .child(text)
         });
         let root = match (&self.message, &self.connection) {
             (None, Some(connection)) => root.flex().child(connection.sidebar.clone()).child(
@@ -721,7 +734,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use gis_config::{Config, Rgb};
+    use gis_config::{Config, Rgb, Theme};
     use gis_core::actions::find;
     use gis_core::tree::{
         Axis, Pane, PaneId, SplitTree, Tab, TabId, TabKind, Tree, Workspace, WorkspaceId,
@@ -730,15 +743,17 @@ mod tests {
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
         AnyWindowHandle, AppContext, Background, Bounds, ClipboardItem, DevicePixels,
-        ElementInputHandler, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-        MouseDownEvent, Pixels, PlatformInput, Point, Quad, RenderImage, ScrollDelta, ScrollEvent,
-        Size, TestAppContext, VisualTestContext, WindowHandle, font, point, px, size,
+        ElementInputHandler, Entity, Hsla, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+        MouseDownEvent, Pixels, PlatformInput, Point, Quad, RenderImage, ScaledPixels, ScrollDelta,
+        ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle, font, point, px, size,
     };
     use serde_json::{Map, json};
 
     use super::{Asked, RootView, SENT_LIMIT, Sent};
     use crate::background_image::BackgroundImage;
     use crate::background_image::tests::{Folder, thirds};
+    use crate::chrome::ChromeColors;
+    use crate::chrome::tests::owners_config;
     use crate::command_palette::tests::mouse_down;
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, tree_on};
     use crate::reader::{ReaderWatch, read_daemon};
@@ -1163,7 +1178,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_palette_over_the_error_page_does_not_panic(cx: &mut TestAppContext) {
         let opening = cx.update(|cx| {
-            open_app_window(None, cx, |_, cx| {
+            open_app_window(None, &Config::default(), cx, |_, cx| {
                 cx.new(|_| RootView::failed(Config::default(), "no gisd".into()))
             })
         });
@@ -1324,9 +1339,12 @@ mod tests {
             let test_writer = client.try_clone().unwrap();
             let inbox = read_daemon(client).unwrap();
             let opening = cx.update(|cx| {
-                open_app_window(Some(size(px(1200.), px(600.))), cx, move |_, cx| {
-                    cx.new(|cx| RootView::new(config, writer, TabId(tab), inbox, cx))
-                })
+                open_app_window(
+                    Some(size(px(1200.), px(600.))),
+                    &config.clone(),
+                    cx,
+                    move |_, cx| cx.new(|cx| RootView::new(config, writer, TabId(tab), inbox, cx)),
+                )
             });
             let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
             settle(cx, "the first tree", |cx| {
@@ -3267,7 +3285,7 @@ mod tests {
         let test_writer = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
         let opening = cx.update(|cx| {
-            open_app_window(None, cx, move |_, cx| {
+            open_app_window(None, &config.clone(), cx, move |_, cx| {
                 cx.new(|cx| RootView::new(config, writer, tab, inbox, cx))
             })
         });
@@ -3376,5 +3394,370 @@ mod tests {
         let expected: Vec<String> = (68..=77).map(|n| format!("n{n}")).collect();
         assert_eq!(rows_shown[..10], expected, "criterion 5");
         assert!(rows_shown.iter().any(|row| row == "n70"), "criterion 5");
+    }
+
+    /// GHO-118: workspace 1, selected, split right into pane A (`zsh` and
+    /// `vim`, `vim` active) and pane B with no tabs; workspace 2 beside it.
+    fn see_through_tree() -> Tree {
+        let w1 = workspace(
+            1,
+            split(Axis::Right, 0.5, leaf(A), leaf(B)),
+            vec![
+                pane(A, &[(ZSH, "zsh"), (VIM, "vim")], VIM),
+                pane(B, &[], 99),
+            ],
+            A,
+        );
+        let w2 = workspace(2, leaf(C), vec![pane(C, &[(C_TAB, "c")], C_TAB)], C);
+        tree_of(vec![w1, w2])
+    }
+
+    fn at(colour: Rgb, alpha: f32) -> Hsla {
+        Hsla {
+            a: alpha,
+            ..hsla(colour)
+        }
+    }
+
+    const BLACK: Rgb = Rgb(0, 0, 0);
+    const WHITE: Rgb = Rgb(0xff, 0xff, 0xff);
+
+    /// What a frame painted: each quad's colour and its bounds cut to its
+    /// content mask, in the window's pixels.
+    struct Painted(Vec<(Hsla, Bounds<Pixels>)>);
+
+    impl Painted {
+        fn of(window: AnyWindowHandle, cx: &mut TestAppContext) -> Painted {
+            let (quads, scale) = quads(window, cx);
+            let logical = |bounds: Bounds<ScaledPixels>| {
+                Bounds::new(
+                    point(px(bounds.origin.x.0 / scale), px(bounds.origin.y.0 / scale)),
+                    size(
+                        px(bounds.size.width.0 / scale),
+                        px(bounds.size.height.0 / scale),
+                    ),
+                )
+            };
+            Painted(
+                quads
+                    .iter()
+                    .map(|quad| {
+                        let shown = quad.bounds.intersect(&quad.content_mask.bounds);
+                        (quad.background.as_solid().unwrap(), logical(shown))
+                    })
+                    .collect(),
+            )
+        }
+
+        /// The colours of the quads that cover all of `area`.
+        fn covering(&self, area: Bounds<Pixels>) -> Vec<Hsla> {
+            self.0
+                .iter()
+                .filter(|(_, shown)| {
+                    shown.origin.x <= area.origin.x
+                        && shown.origin.y <= area.origin.y
+                        && shown.bottom_right().x >= area.bottom_right().x
+                        && shown.bottom_right().y >= area.bottom_right().y
+                })
+                .map(|(colour, _)| *colour)
+                .collect()
+        }
+
+        /// The colours of the quads painted on some of `area`.
+        fn inside(&self, area: Bounds<Pixels>) -> Vec<Hsla> {
+            self.0
+                .iter()
+                .filter(|(_, shown)| !shown.intersect(&area).is_empty())
+                .map(|(colour, _)| *colour)
+                .collect()
+        }
+
+        /// The colours of the quads at exactly `bounds`.
+        fn at(&self, bounds: Bounds<Pixels>) -> Vec<Hsla> {
+            self.0
+                .iter()
+                .filter(|(_, shown)| *shown == bounds)
+                .map(|(colour, _)| *colour)
+                .collect()
+        }
+    }
+
+    fn whole_window() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(600.)))
+    }
+
+    fn sidebar_column() -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(0.)), size(px(SIDEBAR_WIDTH), px(600.)))
+    }
+
+    /// A pane's tab strip and the area below it, inside its 1 px border.
+    fn strip_and_below(pane: Bounds<Pixels>) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let inner = Bounds::new(
+            pane.origin + point(px(1.), px(1.)),
+            size(pane.size.width - px(2.), pane.size.height - px(2.)),
+        );
+        let strip = Bounds::new(inner.origin, size(inner.size.width, px(TAB_BAR_HEIGHT)));
+        let below = Bounds::new(
+            inner.origin + point(px(0.), px(TAB_BAR_HEIGHT)),
+            size(inner.size.width, inner.size.height - px(TAB_BAR_HEIGHT)),
+        );
+        (strip, below)
+    }
+
+    /// Criterion 3 in one frame of the owner's config.
+    fn assert_sidebar_see_through(frame: &str, painted: &Painted) {
+        assert_eq!(
+            painted.covering(whole_window()),
+            [],
+            "{frame}: a quad covers the window"
+        );
+        assert!(
+            painted.covering(sidebar_column()).contains(&at(BLACK, 0.7)),
+            "{frame}: no tint over the sidebar"
+        );
+        let opaque: Vec<Hsla> = painted
+            .inside(sidebar_column())
+            .into_iter()
+            .filter(|colour| colour.a > 0.7)
+            .collect();
+        assert_eq!(opaque, [], "{frame}: quads in the sidebar above 0.7");
+    }
+
+    /// Criterion 4 in one frame of the owner's config, for the pane at
+    /// `pane`.
+    fn assert_bar_see_through(frame: &str, painted: &Painted, pane: Bounds<Pixels>) {
+        let theme = Theme::twilight();
+        let (strip, below) = strip_and_below(pane);
+        assert!(
+            painted
+                .covering(strip)
+                .contains(&at(theme.tab_bar_background, 0.7)),
+            "{frame}: no strip at 0.7 over {strip:?}"
+        );
+        let opaque: Vec<Hsla> = painted
+            .inside(strip)
+            .into_iter()
+            .filter(|colour| colour.a > 0.7)
+            .collect();
+        assert_eq!(opaque, [], "{frame}: quads in the strip above 0.7");
+        assert!(
+            painted.covering(below).contains(&at(theme.background, 1.)),
+            "{frame}: no opaque floor under the bar of {pane:?}"
+        );
+    }
+
+    /// A `RootView` with `config` in a 1200 by 600 window from
+    /// `open_app_window`, writing to `written` and reading from `feed`,
+    /// which sends nothing until the test does, so its first frames come
+    /// before any tree; and the frame painted as the window opened.
+    fn open_before_the_tree(
+        written: &FakeDaemon,
+        feed: &FakeDaemon,
+        config: Config,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<RootView>, Painted) {
+        cx.executor().allow_parking();
+        let writer = written.connect();
+        let inbox = read_daemon(feed.connect()).unwrap();
+        let opening = cx.update(|cx| {
+            open_app_window(
+                Some(size(px(1200.), px(600.))),
+                &config.clone(),
+                cx,
+                move |_, cx| cx.new(|cx| RootView::new(config, writer, TabId(VIM), inbox, cx)),
+            )
+        });
+        let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
+        let at_open = Painted::of(window, cx);
+        (window, root, at_open)
+    }
+
+    /// Gives the view of `open_before_the_tree` `tree` and draws it.
+    fn feed_tree(
+        feed: &FakeDaemon,
+        window: AnyWindowHandle,
+        root: &Entity<RootView>,
+        tree: &Tree,
+        cx: &mut TestAppContext,
+    ) {
+        feed.send(&DaemonMessage::Tree { tree: tree.clone() });
+        let root = root.clone();
+        run_until(window, cx, "the tree", |cx| {
+            root.read_with(cx, |root, _| {
+                root.connection.as_ref().unwrap().tree.as_ref() == Some(tree)
+            })
+        });
+        draw(window, cx);
+    }
+
+    fn has_tree(root: &Entity<RootView>, cx: &TestAppContext) -> bool {
+        root.read_with(cx, |root, _| {
+            root.connection.as_ref().unwrap().tree.is_some()
+        })
+    }
+
+    /// GHO-118, criteria 3 and 4: with the owner's config no frame, from
+    /// the one drawn as the window opens to the one of the tree, holds a
+    /// quad over the whole window; the sidebar and each strip are at 0.7
+    /// under the tint, and each pane is opaque below its bar.
+    #[gpui_kit::test]
+    fn criteria_3_and_4_the_sidebar_and_tab_bars_let_the_desktop_through(cx: &mut TestAppContext) {
+        let written = FakeDaemon::start("chrome-written", tree_on(VIM), json!({}));
+        let feed = FakeDaemon::start("chrome-feed", tree_on(VIM), json!({}));
+        let (window, root, at_open) = open_before_the_tree(&written, &feed, owners_config(), cx);
+        assert!(!has_tree(&root, cx), "a tree came before the first frame");
+        let alone = Bounds::new(point(px(SIDEBAR_WIDTH), px(0.)), size(px(1000.), px(600.)));
+        assert_sidebar_see_through("at open", &at_open);
+        assert_bar_see_through("at open", &at_open, alone);
+
+        draw(window, cx);
+        assert!(!has_tree(&root, cx), "a tree came before the second frame");
+        let before = Painted::of(window, cx);
+        assert_sidebar_see_through("before the tree", &before);
+        assert_bar_see_through("before the tree", &before, alone);
+
+        feed_tree(&feed, window, &root, &see_through_tree(), cx);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let mut bounds = |selector| visual.debug_bounds(selector).unwrap();
+        let (a, b, selected) = (bounds("pane-10"), bounds("pane-20"), bounds("workspace-1"));
+        let drawn = Painted::of(window, cx);
+        assert_sidebar_see_through("with the tree", &drawn);
+        assert_eq!(
+            drawn.at(selected),
+            [at(Theme::twilight().sidebar_selected, 0.7)]
+        );
+        assert_bar_see_through("pane A", &drawn, a);
+        assert_bar_see_through("pane B, no tabs", &drawn, b);
+
+        cx.update_window(window, |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.run_action(find("palette.open").unwrap(), Map::new(), window, cx)
+            })
+        })
+        .unwrap();
+        draw(window, cx);
+        let palette = Painted::of(window, cx);
+        let panel = (at(Theme::twilight().sidebar_background, 1.), px(480.));
+        assert!(
+            palette
+                .0
+                .iter()
+                .any(|(colour, shown)| (*colour, shown.size.width) == panel),
+            "the palette's panel is not opaque"
+        );
+        assert_eq!(
+            palette.covering(whole_window()),
+            [],
+            "the palette's backdrop paints nothing"
+        );
+    }
+
+    /// GHO-118, criterion 5: with the defaults the window is drawn as before
+    /// GHO-118: `Root`'s white under everything, the chrome opaque, no tint.
+    #[gpui_kit::test]
+    fn criterion_5_the_defaults_draw_an_opaque_window(cx: &mut TestAppContext) {
+        let theme = Theme::twilight();
+        let white = [at(WHITE, 1.)];
+        let written = FakeDaemon::start("defaults-written", tree_on(VIM), json!({}));
+        let feed = FakeDaemon::start("defaults-feed", tree_on(VIM), json!({}));
+        let (window, root, at_open) = open_before_the_tree(&written, &feed, Config::default(), cx);
+        assert_eq!(at_open.covering(whole_window()), white, "at open");
+
+        feed_tree(&feed, window, &root, &see_through_tree(), cx);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let mut bounds = |selector| visual.debug_bounds(selector).unwrap();
+        let (a, b, vim) = (bounds("pane-10"), bounds("pane-20"), bounds("tab-12"));
+        let selected = bounds("workspace-1");
+        let drawn = Painted::of(window, cx);
+        assert_eq!(drawn.covering(whole_window()), white);
+        assert_eq!(
+            drawn.inside(sidebar_column()),
+            [
+                at(WHITE, 1.),
+                at(theme.sidebar_background, 1.),
+                at(theme.sidebar_selected, 1.)
+            ],
+            "the column and the selected row, and no tint"
+        );
+        assert_eq!(drawn.at(selected), [at(theme.sidebar_selected, 1.)]);
+        for pane in [a, b] {
+            let (strip, _) = strip_and_below(pane);
+            assert_eq!(drawn.at(strip), [at(theme.tab_bar_background, 1.)]);
+        }
+        assert_eq!(
+            drawn.at(strip_and_below(b).1),
+            [],
+            "the pane with no tabs is filled at the defaults"
+        );
+        assert_eq!(drawn.at(vim), [at(theme.tab_active, 1.)]);
+
+        let empty = Panes::open("defaults-empty", &Tree::new(), 3, cx);
+        assert_eq!(
+            Painted::of(empty.window, cx).covering(whole_window()),
+            white
+        );
+        let (failed, _) = open_failed(Config::default(), cx);
+        assert_eq!(Painted::of(failed, cx).covering(whole_window()), white);
+    }
+
+    /// A window from `open_app_window` showing `RootView::failed`, drawn.
+    fn open_failed(config: Config, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<RootView>) {
+        let opening = cx.update(|cx| {
+            open_app_window(None, &config.clone(), cx, |_, cx| {
+                cx.new(|_| RootView::failed(config, "no gisd at /nowhere/gisd".into()))
+            })
+        });
+        let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
+        draw(window, cx);
+        (window, root)
+    }
+
+    /// GHO-118, criterion 6: below opacity 1 the empty view's text and the
+    /// error lie on the theme's background, opaque, in its foreground.
+    #[gpui_kit::test]
+    fn criterion_6_text_lies_on_an_opaque_fill(cx: &mut TestAppContext) {
+        let floor = at(Theme::twilight().background, 1.);
+        let empty = Panes::open_with("chrome-empty", &Tree::new(), 3, owners_config(), cx);
+        let (failed, error) = open_failed(owners_config(), cx);
+        for (what, window, root, line) in [
+            ("the empty view", empty.window, &empty.root, "cmd+n"),
+            ("the error", failed, &error, "/nowhere/gisd"),
+        ] {
+            let (text, bounds) =
+                root.read_with(cx, |root, _| (root.drawn.text(), root.drawn.bounds()));
+            assert!(text.contains(line), "{what} drew {text:?}");
+            let painted = Painted::of(window, cx);
+            assert!(
+                painted.covering(bounds).contains(&floor),
+                "{what}: no opaque fill under {bounds:?}"
+            );
+            assert!(
+                !painted.inside(whole_window()).contains(&at(WHITE, 1.)),
+                "{what}: Root's white is painted"
+            );
+        }
+    }
+
+    /// GHO-118: `ChromeColors` is set by each `RootView::new`, so a second
+    /// view with another config draws that config's colours.
+    #[gpui_kit::test]
+    fn a_second_root_view_draws_its_own_configs_chrome(cx: &mut TestAppContext) {
+        let theme = Theme::twilight();
+        let _first = Panes::open("chrome-first", &see_through_tree(), VIM, cx);
+        let global = |cx: &TestAppContext| cx.read(|cx| *cx.global::<ChromeColors>());
+        assert_eq!(global(cx), ChromeColors::new(&theme, &Config::default()));
+        let second = Panes::open_with(
+            "chrome-second",
+            &see_through_tree(),
+            VIM,
+            owners_config(),
+            cx,
+        );
+        assert_eq!(global(cx), ChromeColors::new(&theme, &owners_config()));
+        let painted = Painted::of(second.window, cx);
+        assert_eq!(
+            painted.at(sidebar_column()),
+            [at(theme.sidebar_background, 0.7), at(BLACK, 0.7)]
+        );
     }
 }

@@ -3,6 +3,7 @@ use gis_core::tree::{Pane, PaneId};
 use gpui_kit::{Context, Div, Entity, EventEmitter, MouseDownEvent, div, prelude::*};
 
 use crate::action::RunAction;
+use crate::chrome::ChromeColors;
 use crate::tab_bar::TabBar;
 use crate::terminal_element::hsla;
 use crate::terminal_view::TerminalView;
@@ -10,7 +11,8 @@ use crate::terminal_view::TerminalView;
 /// One pane on screen: its tab bar over the view of its active tab, in a
 /// border of `pane_border_focused` when the tree focuses it, else
 /// `pane_border`. A pane with no tabs, or whose active tab has no view,
-/// shows its bar over nothing.
+/// shows its bar over nothing. Below opacity 1 the area under the bar is
+/// filled with `ChromeColors::floor`, opaque, whatever paints on it.
 pub struct PaneView {
     id: PaneId,
     focused: bool,
@@ -50,6 +52,7 @@ impl PaneView {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
+            .when_some(cx.global::<ChromeColors>().floor, Div::bg)
             .when(!self.focused, |below| {
                 below.on_any_mouse_down(cx.listener(move |_, _: &MouseDownEvent, _, cx| {
                     cx.emit(RunAction::with_id("pane.focus", "pane", id.0));

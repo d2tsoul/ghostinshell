@@ -2027,7 +2027,7 @@ pub(crate) mod tests {
         let marker = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
         let opening = cx.update(|cx| {
-            open_app_window(None, cx, move |_, cx| {
+            open_app_window(None, &Config::default(), cx, move |_, cx| {
                 cx.new(|cx| RootView::new(Config::default(), writer, TabId(3), inbox, cx))
             })
         });
