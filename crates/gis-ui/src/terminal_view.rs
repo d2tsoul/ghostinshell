@@ -23,6 +23,10 @@ pub const MAX_CELLS: u16 = 1000;
 /// gives up on the connection. *First value.*
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The view's key context, where the app's window gives the terminal the
+/// keys gpui-base's `Root` binds.
+pub(crate) const KEY_CONTEXT: &str = "Terminal";
+
 /// The mirror's size until the view is laid out; nothing is sent at it.
 const UNSIZED: (u16, u16) = (80, 24);
 
@@ -520,6 +524,7 @@ impl Render for TerminalView {
         };
         div()
             .size_full()
+            .key_context(KEY_CONTEXT)
             .track_focus(&focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_scroll(cx.listener(Self::scroll))
@@ -686,8 +691,8 @@ pub(crate) mod tests {
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
         AnyWindowHandle, AppContext, Bounds, ElementInputHandler, EntityInputHandler, Pixels,
-        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle,
-        WindowOptions, font, point, px, size,
+        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle, font,
+        point, px, size,
     };
     use serde_json::json;
 
@@ -695,6 +700,7 @@ pub(crate) mod tests {
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree};
     use crate::reader::{WAITING_LIMIT, read_daemon};
     use crate::root_view::RootView;
+    use crate::startup::open_app_window;
     use crate::terminal_element::cell_size;
 
     /// A window `cols` by `rows` cells of the default font, with half a cell
@@ -1692,13 +1698,12 @@ pub(crate) mod tests {
         assert_eq!(rows_asked(&received_by_now(&bare, &client)), []);
     }
 
-    /// The app's way to a window: `gpui_kit::init`, then `gpui_kit::open_window`
-    /// with the options `main.rs` passes, which wraps `RootView` in
-    /// gpui-base's `Root`. Sized to 80 by 24 cells afterwards.
+    /// The app's way to a window: `open_app_window` with the size `main.rs`
+    /// passes, which wraps `RootView` in gpui-base's `Root`. Sized to 80 by
+    /// 24 cells afterwards.
     #[gpui_kit::test]
     async fn the_wheel_and_a_key_work_in_a_window_opened_as_the_app_does(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        cx.update(gpui_kit::init);
         let daemon = FakeDaemon::start("scroll-app-window", empty_tree(), json!({}));
         let terminal = hundred_lines();
         let screen = terminal.screen_bytes().unwrap();
@@ -1708,7 +1713,7 @@ pub(crate) mod tests {
         let marker = client.try_clone().unwrap();
         let inbox = read_daemon(client).unwrap();
         let opening = cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+            open_app_window(None, cx, move |_, cx| {
                 cx.new(|cx| RootView::new(Config::default(), writer, TabId(3), inbox, cx))
             })
         });
