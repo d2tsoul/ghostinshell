@@ -489,25 +489,51 @@ fn a_subscriber_that_reads_nothing_stalls_no_action() {
 }
 
 #[test]
-fn a_subscriber_that_leaves_leaves_nothing_behind() {
-    let mut gisd = Gisd::start("leaves");
-    let mut control = gisd.connect();
-    gisd.tab(&mut control, "workspace.new");
-    let staying = gisd.connect();
-    staying.subscribe();
-    staying.next_tree(WAIT, "the staying client's tree at once");
+fn a_repeated_subscribe_keeps_one_subscription_and_leaves_nothing_behind() {
+    let mut gisd = Gisd::start("repeat");
+    let mut b = gisd.connect();
+    gisd.tab(&mut b, "workspace.new");
+    let c = gisd.connect();
+    c.subscribe();
+    c.next_tree(WAIT, "C's tree at once");
     let before = settled_counts(&gisd);
 
-    let leaving = gisd.connect();
-    leaving.subscribe();
-    leaving.next_tree(WAIT, "the leaving client's tree at once");
-    drop(leaving);
-    counts_return_to(&gisd, before, Duration::from_secs(3), "it connected");
+    let mut a = gisd.connect_paused();
+    let connected = settled_counts(&gisd);
+    for _ in 0..300 {
+        a.subscribe();
+    }
+    thread::sleep(Duration::from_secs(1));
+    let threads = gisd.counts().0;
+    assert!(
+        threads <= connected.0 + 1,
+        "{threads} threads after 300 subscribes, {} before",
+        connected.0
+    );
 
-    gisd.ok(&mut control, "workspace.new", json!({}));
-    let tree = staying.next_tree(WAIT, "the tree of workspace.new");
-    assert_eq!(tree.window.workspaces.len(), 2, "{tree:?}");
-    assert_eq!(tree, control.get_tree());
+    let tab = gisd.tab(&mut b, "tab.new-terminal");
+    b.ok("tab.close", json!({"tab": tab}));
+    a.resume();
+    let trees = a.trees_until_quiet(Duration::from_secs(1));
+    assert_eq!(
+        trees.last(),
+        Some(&b.get_tree()),
+        "A's last tree of {} is the current one",
+        trees.len()
+    );
+
+    drop(a);
+    counts_return_to(&gisd, before, Duration::from_secs(3), "A connected");
+    gisd.ok(&mut b, "workspace.new", json!({}));
+    let deadline = Instant::now() + WAIT;
+    let tree = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let tree = c.next_tree(left, "C's tree of workspace.new");
+        if tree.window.workspaces.len() == 2 {
+            break tree;
+        }
+    };
+    assert_eq!(tree, b.get_tree());
 }
 
 #[test]
@@ -588,6 +614,24 @@ fn pids_of(tree: &Tree, tab: u64) -> Option<u32> {
         })
 }
 
+/// Every `exited` the client gets until none has come for `quiet`.
+fn exits_until_quiet(conn: &Conn, quiet: Duration) -> Vec<(u64, Option<i32>)> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut exits = Vec::new();
+    loop {
+        match conn.incoming.recv_timeout(quiet) {
+            Ok(Ok(Incoming::Message(DaemonMessage::Exited { tab, status }))) => {
+                exits.push((tab, status));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => panic!("what gisd sent does not parse: {err}"),
+            Err(RecvTimeoutError::Timeout) if !exits.is_empty() => return exits,
+            Err(err) => panic!("no exited: {err}"),
+        }
+        assert!(Instant::now() < deadline, "messages kept coming for 60 s");
+    }
+}
+
 #[test]
 fn a_shell_that_exits_closes_its_tab() {
     let mut gisd = Gisd::start("exit3");
@@ -596,12 +640,15 @@ fn a_shell_that_exits_closes_its_tab() {
     let second = gisd.tab(&mut control, "tab.new-terminal");
     let attached = gisd.connect();
     attached.attach(second);
+    let mut lagging = gisd.connect_paused();
+    lagging.attach(second);
     let subscriber = gisd.connect();
     subscriber.subscribe();
     subscriber.next_tree(WAIT, "the tree at once");
 
-    control.type_in(second, "exit 3\r");
-    let deadline = Instant::now() + WAIT;
+    control.type_in(second, "yes | head -c 5000000; exit 3\r");
+    let typed = Instant::now();
+    let deadline = typed + Duration::from_secs(60);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if let Incoming::Message(DaemonMessage::Exited { tab, status }) =
@@ -616,6 +663,14 @@ fn a_shell_that_exits_closes_its_tab() {
     let pane = &tree.window.workspaces[0].panes[0];
     assert_eq!(pane.active_tab, TabId(first), "the first tab is active");
     assert_eq!(tree, control.get_tree());
+
+    thread::sleep(Duration::from_secs(3).saturating_sub(typed.elapsed()));
+    lagging.resume();
+    assert_eq!(
+        exits_until_quiet(&lagging, Duration::from_secs(2)),
+        [(second, Some(3))],
+        "the lagging client's exits"
+    );
 }
 
 #[test]

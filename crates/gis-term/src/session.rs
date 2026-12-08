@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use crate::Terminal;
@@ -34,6 +34,7 @@ pub struct Session {
     stop: Mutex<Option<UnixStream>>,
     pid: u32,
     subscribers: Arc<Mutex<Subscribers>>,
+    status: Arc<OnceLock<u32>>,
 }
 
 /// How many output chunks, each at most 64 KB, a subscriber's queue holds
@@ -44,6 +45,9 @@ const QUEUE: usize = 64;
 /// while that many wait are dropped: the program gets the bytes typed first,
 /// in order, and loses the later ones.
 const INPUT_LIMIT: usize = 4 << 20;
+
+/// A subscription's id, the screen, the queue after it and the exit status.
+pub type Subscribed = (u64, Vec<u8>, Receiver<SessionEvent>, Arc<OnceLock<u32>>);
 
 /// The queues of everyone subscribed to a session's output.
 #[derive(Default)]
@@ -85,11 +89,13 @@ impl Session {
         let terminal = Arc::new(Mutex::new(terminal));
         let (events, receiver) = channel();
         let subscribers = Arc::new(Mutex::new(Subscribers::default()));
+        let status = Arc::new(OnceLock::new());
         let reader = {
             let shared = Shared {
                 terminal: Arc::clone(&terminal),
                 pty: Arc::clone(&pty),
                 subscribers: Arc::clone(&subscribers),
+                status: Arc::clone(&status),
                 input: input.clone(),
             };
             thread::Builder::new()
@@ -104,6 +110,7 @@ impl Session {
             stop: Mutex::new(Some(stop)),
             pid,
             subscribers,
+            status,
         };
         Ok((session, receiver))
     }
@@ -139,8 +146,12 @@ impl Session {
     /// then `Exited`: taken under the terminal's lock, so the queue starts
     /// exactly where the screen ends. A subscriber whose queue is full is
     /// dropped and its queue hangs up; it subscribes again for a new screen.
-    /// Fails once the reader has ended without reaping the program.
-    pub fn subscribe(&self) -> io::Result<(u64, Vec<u8>, Receiver<SessionEvent>)> {
+    /// Also the exit status, set once the program is reaped and before any
+    /// subscriber is told; it outlives the session and holds no descriptor,
+    /// so a subscriber dropped for lagging learns the status after the
+    /// session is gone. Fails once the reader has ended without reaping the
+    /// program.
+    pub fn subscribe(&self) -> io::Result<Subscribed> {
         let terminal = lock(&self.terminal);
         let screen = terminal.screen_bytes().map_err(io::Error::other)?;
         let (sender, events) = sync_channel(QUEUE);
@@ -154,7 +165,7 @@ impl Session {
             }
             Some(None) => return Err(io::Error::other("the program ended unreaped")),
         }
-        Ok((id, screen, events))
+        Ok((id, screen, events, Arc::clone(&self.status)))
     }
 
     pub fn unsubscribe(&self, id: u64) {
@@ -273,6 +284,7 @@ struct Shared {
     terminal: Arc<Mutex<Terminal>>,
     pty: Arc<Mutex<Pty>>,
     subscribers: Arc<Mutex<Subscribers>>,
+    status: Arc<OnceLock<u32>>,
     input: PtyInput,
 }
 
@@ -339,6 +351,9 @@ fn read_until_exit(
     }
     pty::wait_for_exit(pid);
     let status = lock(&shared.pty).reap().ok();
+    if let Some(status) = status {
+        let _ = shared.status.set(status);
+    }
     let mut subscribers = lock(&shared.subscribers);
     subscribers.ended = Some(status);
     for (_, sender) in subscribers.senders.drain(..) {
@@ -658,7 +673,7 @@ mod tests {
         let (session, events) = login_shell(&home, &[], 80, 24);
         session.write_input(b"echo $((20+1))-before\r").unwrap();
         read_until_contains(&events, "21-before");
-        let (_, screen, subscribed) = session.subscribe().unwrap();
+        let (_, screen, subscribed, _) = session.subscribe().unwrap();
         assert!(String::from_utf8_lossy(&screen).contains("21-before"));
 
         session.write_input(b"echo $((20+2))-after\r").unwrap();
@@ -670,7 +685,7 @@ mod tests {
     fn a_full_subscriber_is_dropped_and_the_shell_runs_on() {
         let home = Home::new();
         let (session, events) = login_shell(&home, &[], 80, 24);
-        let (_, _, stalled) = session.subscribe().unwrap();
+        let (_, _, stalled, _) = session.subscribe().unwrap();
         session
             .write_input(b"yes 0123456789012345678901234567890123456789012345678 | head -c 8388608; echo $((40+4))-done\r")
             .unwrap();
@@ -703,9 +718,37 @@ mod tests {
                 break;
             }
         }
-        let (_, _, subscribed) = session.subscribe().unwrap();
+        let (_, _, subscribed, _) = session.subscribe().unwrap();
         assert_eq!(subscribed.try_recv(), Ok(SessionEvent::Exited(4)));
         assert_eq!(subscribed.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn the_exit_status_is_set_before_exited_and_outlives_the_session() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        let (_, _, subscribed, status) = session.subscribe().unwrap();
+        assert_eq!(status.get(), None, "set while the shell runs");
+        session.write_input(b"exit 5\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match subscribed.recv_timeout(left) {
+                Ok(SessionEvent::Output(_)) => {}
+                Ok(SessionEvent::Exited(exited)) => {
+                    assert_eq!((exited, status.get()), (5, Some(&5)));
+                    break;
+                }
+                Err(error) => panic!("no exit within 10 s: {error}"),
+            }
+        }
+        drop((session, events, subscribed));
+        assert_eq!(status.get(), Some(&5));
+        assert_eq!(
+            Arc::strong_count(&status),
+            1,
+            "only the subscriber holds it"
+        );
     }
 
     #[test]
@@ -715,7 +758,7 @@ mod tests {
         session.write_input(b"echo $((30+3))-ready\r").unwrap();
         read_until_contains(&events, "33-ready");
         let session = Arc::new(session);
-        let (_, _, attached) = session.subscribe().unwrap();
+        let (_, _, attached, _) = session.subscribe().unwrap();
         let pid = session.pid() as libc::pid_t;
 
         let started = Instant::now();
@@ -747,7 +790,7 @@ mod tests {
             .try_iter()
             .find(|event| matches!(event, SessionEvent::Exited(_)));
         assert!(exited.is_some(), "the attached subscriber got no Exited");
-        let (_, _, later) = session.subscribe().unwrap();
+        let (_, _, later, _) = session.subscribe().unwrap();
         assert!(matches!(later.try_recv(), Ok(SessionEvent::Exited(_))));
         session.write_input(b"echo gone\r").unwrap();
         let _ = session.resize(100, 30);

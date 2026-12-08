@@ -102,9 +102,19 @@ impl Daemon {
         Ok(subscription)
     }
 
-    /// Gives every subscriber's thread the current tree. It never waits.
-    pub fn tree_changed(&self) {
-        self.state().tree_changed();
+    /// Puts the current tree in the subscription's mailbox, as a repeated
+    /// `subscribe` asks: no new thread, and no tree older than one sent.
+    pub fn resend(&self, subscription: &Subscription) {
+        let state = self.state();
+        subscription.0.put(&state.tree_line());
+    }
+
+    /// Gives every subscriber's thread the tree of `state`. It never waits
+    /// and writes to no client. A change calls it under the lock it changed
+    /// the tree under, so each change sends its own tree, in order.
+    fn tree_changed(state: &mut State) {
+        let line = state.tree_line();
+        state.subscribers.retain(|mailbox| mailbox.put(&line));
     }
 
     /// The session of a terminal tab.
@@ -116,8 +126,7 @@ impl Daemon {
         let mut state = self.state();
         let (workspace, pane, tab) = state.tree.workspace_new();
         self.start_shell(&mut state, (workspace, pane, tab), &self.home)?;
-        drop(state);
-        self.tree_changed();
+        Daemon::tree_changed(&mut state);
         Ok(json!({"workspace": workspace.0, "pane": pane.0, "tab": tab.0}))
     }
 
@@ -132,8 +141,7 @@ impl Daemon {
             focused(&state.tree).ok_or_else(|| tree_error(TreeError::NoWorkspace))?;
         let tab = state.tree.tab_new_terminal().map_err(tree_error)?;
         self.start_shell(&mut state, (workspace, pane, tab), &cwd)?;
-        drop(state);
-        self.tree_changed();
+        Daemon::tree_changed(&mut state);
         Ok(json!({"tab": tab.0}))
     }
 
@@ -141,8 +149,12 @@ impl Daemon {
     /// end after the lock is released, whoever else still holds them: a
     /// closing shell has a grace period, and only this request waits for it.
     fn tab_close(&self, tab: Option<TabId>) -> Result<Value, String> {
-        let closed = self.state().close(tab).map_err(tree_error)?;
-        self.tree_changed();
+        let closed = {
+            let mut state = self.state();
+            let closed = state.close(tab).map_err(tree_error)?;
+            Daemon::tree_changed(&mut state);
+            closed
+        };
         end(closed);
         Ok(json!({}))
     }
@@ -204,11 +216,6 @@ impl State {
             .iter()
             .filter_map(|tab| self.sessions.remove(tab))
             .collect())
-    }
-
-    fn tree_changed(&mut self) {
-        let line = self.tree_line();
-        self.subscribers.retain(|mailbox| mailbox.put(&line));
     }
 
     fn tree_line(&self) -> Arc<[u8]> {
@@ -330,7 +337,7 @@ fn drain(tab: TabId, events: Receiver<SessionEvent>, state: Weak<Mutex<State>>) 
                 let closed = state
                     .close(Some(tab))
                     .expect("a tab with a session is in the tree");
-                state.tree_changed();
+                Daemon::tree_changed(&mut state);
                 closed
             };
             drop(state);

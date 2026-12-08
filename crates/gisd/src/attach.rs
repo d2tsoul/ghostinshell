@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use gis_core::tree::TabId;
@@ -62,7 +62,7 @@ impl Connection {
         let _ = session.resize(cols, rows);
         let subscribed = session.subscribe();
         let session = Arc::downgrade(&session);
-        let Ok((id, screen, events)) = subscribed else {
+        let Ok((id, screen, events, status)) = subscribed else {
             return self.gone(tab);
         };
         let attachment = Attachment {
@@ -74,6 +74,7 @@ impl Connection {
             session: attachment.session.clone(),
             subscription: Arc::clone(&attachment.subscription),
             writer: Arc::clone(&self.writer),
+            status,
         };
         let started = thread::Builder::new()
             .name(format!("gisd-attach-{tab}"))
@@ -210,6 +211,9 @@ struct Forward {
     session: Weak<Session>,
     subscription: Subscription,
     writer: Writer,
+    /// The session's exit status, which outlives it: a forward dropped for
+    /// lagging after its session was freed still sends it.
+    status: Arc<OnceLock<u32>>,
 }
 
 impl Forward {
@@ -240,7 +244,11 @@ impl Forward {
             match self.subscribe_again() {
                 Again::Subscribed(again, next) => (screen, events) = (again, next),
                 Again::Ended => {
-                    self.exited(None);
+                    self.exited(
+                        self.status
+                            .get()
+                            .and_then(|&status| i32::try_from(status).ok()),
+                    );
                     return;
                 }
                 Again::Detached => return,
@@ -257,7 +265,7 @@ impl Forward {
             return Again::Detached;
         }
         match session.as_ref().map(|session| session.subscribe()) {
-            Some(Ok((id, screen, events))) => {
+            Some(Ok((id, screen, events, _))) => {
                 *subscription = Some(id);
                 Again::Subscribed(screen, events)
             }
@@ -281,7 +289,7 @@ impl Forward {
 enum Again {
     /// It was dropped for lagging: a new screen, then the output after it.
     Subscribed(Vec<u8>, Receiver<SessionEvent>),
-    /// The session is gone, or ended without an exit status.
+    /// The session is gone, or ended unreaped.
     Ended,
     Detached,
 }

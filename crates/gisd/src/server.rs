@@ -84,9 +84,10 @@ fn read_until_closed(
                 from,
                 count,
             } => connection.rows(daemon, id, tab, from, count)?,
-            ClientMessage::Subscribe => {
-                *subscription = Some(daemon.subscribe(connection.whole_writer())?);
-            }
+            ClientMessage::Subscribe => match subscription {
+                Some(subscription) => daemon.resend(subscription),
+                None => *subscription = Some(daemon.subscribe(connection.whole_writer())?),
+            },
         }
     }
     Ok(())
