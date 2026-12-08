@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -41,6 +41,13 @@ impl Connection {
 
     pub fn reply(&self, message: &DaemonMessage) -> io::Result<()> {
         write_message(&mut *lock(&self.writer), message)
+    }
+
+    /// A writer for whole messages to this client: each `write` takes the
+    /// connection's writer lock and writes all it is given, so it never
+    /// lands between a message and its frame or inside a frame.
+    pub fn whole_writer(&self) -> WholeWriter {
+        WholeWriter(Arc::clone(&self.writer))
     }
 
     /// Sizes the tab to the client, then a thread of its own sends `screen`,
@@ -164,6 +171,19 @@ impl Connection {
         if let Some(attachment) = self.attached.remove(&tab) {
             attachment.end();
         }
+    }
+}
+
+pub struct WholeWriter(Writer);
+
+impl Write for WholeWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        lock(&self.0).write_all(bytes)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        lock(&self.0).flush()
     }
 }
 
