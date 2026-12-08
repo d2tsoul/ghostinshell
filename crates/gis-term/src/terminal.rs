@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use libghostty_vt::effect::OnPtyWrite;
 use libghostty_vt::error::Error;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
+use libghostty_vt::mode::Mode;
+use libghostty_vt::paste;
 use libghostty_vt::point::{Coordinate, Point};
 use libghostty_vt::render::{RenderState, Snapshot};
 use libghostty_vt::selection::Selection;
@@ -120,6 +122,65 @@ impl Terminal {
             .filter(|c| !c.is_control())
             .collect();
         (!title.is_empty()).then_some(title)
+    }
+
+    /// Whether the program turned on mouse tracking, in any mode.
+    pub fn mouse_tracking(&self) -> bool {
+        self.inner.is_mouse_tracking().unwrap_or(false)
+    }
+
+    /// Selects the visible cells from `from` to `to`, each column then row
+    /// and either first, both included, wrapping as text runs; none clears
+    /// the selection. The terminal keeps it: output that moves its rows
+    /// moves it along, and the render state marks the cells.
+    pub fn select(&mut self, cells: Option<((u16, u16), (u16, u16))>) -> Result<(), Error> {
+        let Some((from, to)) = cells else {
+            self.inner.set_selection(None)?;
+            return Ok(());
+        };
+        let at = |(col, row): (u16, u16)| {
+            self.inner.grid_ref(Point::Active(Coordinate {
+                x: col,
+                y: u32::from(row),
+            }))
+        };
+        let selection = Selection::new(&self.inner, at(from)?, at(to)?, false);
+        self.inner.set_selection(Some(selection))?;
+        Ok(())
+    }
+
+    pub fn has_selection(&self) -> bool {
+        matches!(self.inner.selection(), Ok(Some(_)))
+    }
+
+    /// The selected text as Ghostty copies it: plain, lines that wrapped
+    /// joined, blanks at the end of each line trimmed, and a wide character
+    /// whole when either half is selected. Empty with no selection.
+    pub fn selection_text(&self) -> Result<String, Error> {
+        let Some(selection) = self.inner.selection()? else {
+            return Ok(String::new());
+        };
+        let mut formatter = Formatter::new(&self.inner)?;
+        formatter
+            .set_format(Format::Plain)?
+            .set_unwrap(true)?
+            .set_trim(true)?
+            .set_selection(Some(selection))?;
+        let bytes = formatter.format_alloc(None)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `text` as a paste sends it, by libghostty-vt's rule, which it
+    /// applies to `text` in place: bracketed with `ESC[200~` and `ESC[201~`
+    /// when the program turned on mode 2004, an end marker inside made
+    /// harmless; otherwise each LF a CR. NUL, BS, ENQ, EOT, ESC, DEL and
+    /// ctrl C, O, Q, R, S, U, V, W, Z and backslash become spaces either way.
+    pub fn encode_paste(&self, text: &mut [u8]) -> Result<Vec<u8>, Error> {
+        let bracketed = self.inner.mode(Mode::BRACKETED_PASTE)?;
+        let mut out = vec![0; text.len() + 12];
+        let len = paste::encode(text, bracketed, &mut out)?;
+        out.truncate(len);
+        Ok(out)
     }
 
     pub fn history_len(&self) -> Result<usize, Error> {
@@ -405,6 +466,82 @@ mod tests {
         assert_eq!(title_after(&mut terminal, "\u{7f}\u{85}\u{9b}"), None);
         assert_eq!(title_after(&mut terminal, "vim").as_deref(), Some("vim"));
         assert_eq!(title_after(&mut terminal, ""), None);
+    }
+
+    fn selected(terminal: &mut Terminal, from: (u16, u16), to: (u16, u16)) -> String {
+        terminal.select(Some((from, to))).unwrap();
+        terminal.selection_text().unwrap()
+    }
+
+    #[test]
+    fn criterion_2_selection_text_is_plain_unwrapped_and_trimmed() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        terminal.write(b"hello world\r\nsecond");
+        assert_eq!(selected(&mut terminal, (0, 0), (4, 0)), "hello");
+        assert!(terminal.has_selection());
+        assert_eq!(selected(&mut terminal, (6, 0), (5, 1)), "world\nsecond");
+        assert_eq!(selected(&mut terminal, (5, 1), (6, 0)), "world\nsecond");
+        assert_eq!(selected(&mut terminal, (6, 0), (40, 0)), "world");
+        terminal.select(None).unwrap();
+        assert!(!terminal.has_selection());
+        assert_eq!(terminal.selection_text().unwrap(), "");
+
+        let mut wrapped = Terminal::new(80, 24, LIMIT).unwrap();
+        wrapped.write(&[b'x'; 85]);
+        assert_eq!(selected(&mut wrapped, (70, 0), (4, 1)), "x".repeat(15));
+    }
+
+    #[test]
+    fn half_of_a_wide_character_selects_all_of_it() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        terminal.write("a日本b".as_bytes());
+        assert_eq!(selected(&mut terminal, (1, 0), (2, 0)), "日");
+        assert_eq!(selected(&mut terminal, (2, 0), (3, 0)), "日本");
+    }
+
+    fn pasted(terminal: &Terminal, text: &[u8]) -> Vec<u8> {
+        terminal.encode_paste(&mut text.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn criterion_3_a_paste_is_bracketed_when_asked_and_cannot_end_the_bracket() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        assert_eq!(pasted(&terminal, b"ls\n"), b"ls\r");
+        terminal.write(b"\x1b[?2004h");
+        assert_eq!(pasted(&terminal, b"ls\n"), b"\x1b[200~ls\n\x1b[201~");
+        assert_eq!(
+            pasted(&terminal, b"x\x1b[201~y\x03"),
+            b"\x1b[200~x [201~y \x1b[201~"
+        );
+        assert_eq!(pasted(&terminal, b""), b"\x1b[200~\x1b[201~");
+    }
+
+    /// The C0 bytes and DEL a paste turns into spaces, bracketed or not;
+    /// every other C0 byte passes.
+    const UNSAFE: &[u8] = b"\x00\x08\x05\x04\x1b\x7f\x03\x1c\x15\x1a\x11\x13\x17\x16\x12\x0f";
+
+    #[test]
+    fn a_paste_turns_keys_the_user_did_not_type_into_spaces() {
+        let mut terminal = Terminal::new(80, 24, LIMIT).unwrap();
+        for bracketed in [false, true] {
+            for byte in (0..0x20).chain([0x7f]) {
+                let sent = pasted(&terminal, &[b'a', byte, b'b']);
+                let body = if bracketed {
+                    &sent[6..sent.len() - 6]
+                } else {
+                    &sent[..]
+                };
+                let expected = match byte {
+                    _ if UNSAFE.contains(&byte) => b' ',
+                    b'\n' if !bracketed => b'\r',
+                    _ => byte,
+                };
+                assert_eq!(body, [b'a', expected, b'b'], "{byte:#04x}, {bracketed}");
+            }
+            terminal.write(b"\x1b[?2004h");
+        }
+        let c1 = "a\u{9b}b".as_bytes();
+        assert_eq!(pasted(&terminal, c1)[6..10], *c1, "C1 inside UTF-8 passes");
     }
 
     #[test]

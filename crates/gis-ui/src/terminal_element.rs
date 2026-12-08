@@ -2,10 +2,11 @@ use std::mem;
 
 use gis_config::Rgb;
 use gpui_kit::{
-    App, Bounds, Element, ElementId, ElementInputHandler, Entity, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine,
-    SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, TextSystem, UnderlineStyle,
-    Window, fill, point, px, relative, size,
+    App, Bounds, DispatchPhase, Element, ElementId, ElementInputHandler, Entity, Font, FontStyle,
+    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Rgba, ShapedLine, SharedString,
+    Size, StrikethroughStyle, Style, TextAlign, TextRun, TextSystem, UnderlineStyle, Window, fill,
+    point, px, relative, size,
 };
 
 use crate::terminal_grid::GridCell;
@@ -13,10 +14,14 @@ use crate::terminal_view::TerminalView;
 
 /// Paints the rows a `TerminalView` shows into all the space it is given,
 /// with GPUI's text system and glyph atlas: the theme's background, cell
-/// backgrounds, the cursor, the text, then the input method's marked text
-/// at the cursor, underlined. Scrolled back, the rows fetched from the
-/// scrollback come first and the live grid's follow, the cursor with its row. It tells the view how many cells fit before
-/// it reads the grid, and registers the view as the window's input handler.
+/// backgrounds, selected cells on the theme's `selection`, the cursor, the
+/// text, then the input method's marked text at the cursor, underlined.
+/// Scrolled back, the rows fetched from the scrollback come first and the
+/// live grid's follow, the cursor with its row. It tells the view where it
+/// is and how many cells fit before it reads the grid, and registers the
+/// view as the window's input handler. A mouse button pressed over it goes
+/// to the view; every move and release in the window does too, so the
+/// view follows a drag that began in it wherever the pointer goes.
 pub struct TerminalElement {
     view: Entity<TerminalView>,
 }
@@ -42,7 +47,7 @@ impl TerminalElement {
 
 impl Element for TerminalElement {
     type RequestLayoutState = ();
-    type PrepaintState = PaintBuffers;
+    type PrepaintState = (PaintBuffers, Hitbox);
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -73,7 +78,7 @@ impl Element for TerminalElement {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> PaintBuffers {
+    ) -> (PaintBuffers, Hitbox) {
         let (font, font_size) = {
             let view = self.view.read(cx);
             (view.font().clone(), view.font_size())
@@ -82,7 +87,7 @@ impl Element for TerminalElement {
         let cols = cells_in(bounds.size.width, cell.width);
         let rows = cells_in(bounds.size.height, cell.height);
         let mut buffers = self.view.update(cx, |view, _| {
-            view.fit(cols, rows);
+            view.fit(bounds.origin, cell, cols, rows);
             mem::take(view.paint_buffers())
         });
         buffers.quads.clear();
@@ -100,11 +105,18 @@ impl Element for TerminalElement {
             let cols = shown.cols();
             for row in 0..shown.rows() {
                 let (grid, from) = shown.row(row);
+                let bg_at = |col: u16| {
+                    if grid.is_selected(from, col) {
+                        theme.selection
+                    } else {
+                        grid.cell(from, col).bg
+                    }
+                };
                 let mut col = 0;
                 while col < cols {
-                    let bg = grid.cell(from, col).bg;
+                    let bg = bg_at(col);
                     let start = col;
-                    while col < cols && grid.cell(from, col).bg == bg {
+                    while col < cols && bg_at(col) == bg {
                         col += 1;
                     }
                     if bg != theme.background {
@@ -125,6 +137,9 @@ impl Element for TerminalElement {
             let look = |row: u16, col: u16| {
                 let (grid, from) = shown.row(row);
                 let mut cell = *grid.cell(from, col);
+                if grid.is_selected(from, col) {
+                    cell.fg = theme.selection_foreground;
+                }
                 if cursor.is_some_and(|c| (c.row, c.col) == (row, col)) {
                     cell.fg = theme.cursor_text;
                 }
@@ -185,7 +200,10 @@ impl Element for TerminalElement {
                     .shape_line(view.marked().clone(), font_size, &[run], None);
             (Bounds::new(origin, size(line.width, cell.height)), line)
         });
-        buffers
+        (
+            buffers,
+            window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        )
     }
 
     fn paint(
@@ -194,10 +212,31 @@ impl Element for TerminalElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _: &mut (),
-        buffers: &mut PaintBuffers,
+        (buffers, hitbox): &mut (PaintBuffers, Hitbox),
         window: &mut Window,
         cx: &mut App,
     ) {
+        // The listeners hold the view weakly: one dropped since this frame
+        // gets nothing.
+        let (view, over) = (self.view.downgrade(), hitbox.clone());
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble && over.is_hovered(window) {
+                let _ = view.update(cx, |view, cx| view.mouse_down(event, cx));
+            }
+        });
+        let (view, over) = (self.view.downgrade(), hitbox.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                let hovered = over.is_hovered(window);
+                let _ = view.update(cx, |view, cx| view.mouse_moved(event, hovered, cx));
+            }
+        });
+        let view = self.view.downgrade();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase == DispatchPhase::Bubble {
+                let _ = view.update(cx, |view, cx| view.mouse_up(event, cx));
+            }
+        });
         if let Some(focus) = self.view.read(cx).focus_handle() {
             window.handle_input(
                 focus,

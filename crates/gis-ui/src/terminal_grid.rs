@@ -43,6 +43,9 @@ pub struct TerminalGrid {
     cells: Vec<GridCell>,
     text: Vec<String>,
     grapheme: String,
+    /// Each row's selected columns, first and last; none where nothing on
+    /// the row is selected.
+    selected: Vec<Option<(u16, u16)>>,
     cursor: Option<GridCursor>,
     redraw_all: bool,
 }
@@ -58,6 +61,7 @@ impl TerminalGrid {
             cells: Vec::new(),
             text: Vec::new(),
             grapheme: String::new(),
+            selected: Vec::new(),
             cursor: None,
             redraw_all: true,
         })
@@ -93,6 +97,11 @@ impl TerminalGrid {
         &self.text[usize::from(row)][first.start as usize..(last.start + last.len) as usize]
     }
 
+    /// Whether the cell at `row`, `col` is in the terminal's selection.
+    pub fn is_selected(&self, row: u16, col: u16) -> bool {
+        self.selected[usize::from(row)].is_some_and(|(first, last)| (first..=last).contains(&col))
+    }
+
     /// A whole row as text, blank cells as spaces.
     pub fn row_text(&self, row: u16) -> &str {
         &self.text[usize::from(row)]
@@ -115,6 +124,7 @@ impl TerminalGrid {
             self.cells
                 .resize(usize::from(cols) * usize::from(rows), blank);
             self.text.resize_with(usize::from(rows), String::new);
+            self.selected.resize(usize::from(rows), None);
             for text in &mut self.text {
                 text.clear();
                 text.reserve(usize::from(cols) * 4);
@@ -135,6 +145,10 @@ impl TerminalGrid {
             if y >= rows {
                 break;
             }
+            // A selection changes no row's dirty mark, so every row's is read.
+            self.selected[usize::from(y)] = row
+                .selection()?
+                .map(|selection| (selection.start_x, selection.end_x));
             if all || row.dirty()? {
                 let text = &mut self.text[usize::from(y)];
                 text.clear();
@@ -303,5 +317,34 @@ mod tests {
         mirror.write(b"\x1b[?25l");
         grid.update(&mirror, &theme).unwrap();
         assert_eq!(grid.cursor(), None);
+    }
+
+    #[test]
+    fn the_selection_is_read_on_every_update_whatever_is_dirty() {
+        let theme = Theme::twilight();
+        let mut mirror = Terminal::new(80, 24, 0).unwrap();
+        mirror.write(b"hello world\r\nsecond");
+        let mut grid = TerminalGrid::new().unwrap();
+        grid.update(&mirror, &theme).unwrap();
+        assert!(!grid.is_selected(0, 0));
+
+        mirror.select(Some(((6, 0), (2, 1)))).unwrap();
+        grid.update(&mirror, &theme).unwrap();
+        let row = |row| {
+            (0..80)
+                .filter(|&col| grid.is_selected(row, col))
+                .collect::<Vec<u16>>()
+        };
+        assert_eq!(row(0), (6..80).collect::<Vec<u16>>());
+        assert_eq!(row(1), [0, 1, 2]);
+        assert_eq!(row(2), [] as [u16; 0]);
+
+        mirror.select(None).unwrap();
+        grid.update(&mirror, &theme).unwrap();
+        assert!((0..24).all(|row| row_clear(&grid, row)));
+    }
+
+    fn row_clear(grid: &TerminalGrid, row: u16) -> bool {
+        (0..grid.cols()).all(|col| !grid.is_selected(row, col))
     }
 }

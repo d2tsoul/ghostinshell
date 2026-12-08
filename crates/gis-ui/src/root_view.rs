@@ -4,15 +4,17 @@ use std::future::poll_fn;
 use std::io;
 use std::mem;
 use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::task::Poll;
+use std::thread;
 
 use gis_config::{Config, Keymap};
 use gis_core::actions::{ActionSpec, RunsIn, find};
 use gis_core::tree::{Pane, PaneId, TabId, TabKind, Tree, Workspace};
 use gis_proto::{Client, ClientMessage, DaemonMessage, Frame, Outcome};
 use gpui_kit::{
-    Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseDownEvent, Render, SharedString,
-    StyledText, Subscription, Task, TextLayout, Window, div, prelude::*,
+    App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseDownEvent, Render,
+    SharedString, StyledText, Subscription, Task, TextLayout, Window, div, prelude::*,
 };
 use serde_json::{Map, Value};
 
@@ -71,7 +73,9 @@ struct Connection {
     /// has a view.
     focused: Option<TabId>,
     workspace: Entity<WorkspaceView>,
-    _actions: Subscription,
+    /// The actions the workspace view asks for, taken from the first draw
+    /// on, when there is a window to run them in.
+    actions: Option<Subscription>,
     _reading: Task<()>,
 }
 
@@ -128,9 +132,6 @@ impl RootView {
             workspace.show_pane(alone, cx);
             workspace
         });
-        let actions = cx.subscribe(&workspace, |root, _, event: &RunAction, cx| {
-            root.run_action(event.action, event.args.clone(), cx)
-        });
         let reading = cx.spawn(async move |this, cx| {
             while let Some(batch) = inbox.next_batch().await {
                 let shown = this.update(cx, |root, cx| {
@@ -150,7 +151,7 @@ impl RootView {
             views: vec![(tab, terminal)],
             focused: Some(tab),
             workspace,
-            _actions: actions,
+            actions: None,
             _reading: reading,
         };
         RootView::with(config, Some(connection), None)
@@ -196,11 +197,13 @@ impl RootView {
     /// action of `gisd` goes as a `request`, its `result` awaited by no one;
     /// with no connection, or once it ended, it is dropped. While the
     /// palette is open only `app.quit` runs. `terminal.copy` and
-    /// `terminal.paste` come with `GHO-21`; until then they run nothing.
+    /// `terminal.paste` act on the focused terminal, and with none do
+    /// nothing.
     pub fn run_action(
         &mut self,
         action: &'static ActionSpec,
         args: Map<String, Value>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.palette.is_some() && action.name != "app.quit" {
@@ -213,15 +216,29 @@ impl RootView {
                 }
             }
             (RunsIn::App, "app.quit") => cx.quit(),
+            (RunsIn::App, "terminal.copy") => {
+                if let Some(terminal) = self.focused_terminal(window, cx) {
+                    terminal.update(cx, |terminal, cx| terminal.copy(cx));
+                }
+            }
+            (RunsIn::App, "terminal.paste") => {
+                if let Some(terminal) = self.focused_terminal(window, cx) {
+                    terminal.update(cx, |terminal, cx| terminal.paste(cx));
+                }
+            }
             (RunsIn::App, "palette.open") => {
                 let palette = cx.new(|cx| CommandPalette::new(self.config.theme.clone(), cx));
-                cx.subscribe(&palette, |root, _, event: &PaletteEvent, cx| {
-                    root.palette = None;
-                    cx.notify();
-                    if let PaletteEvent::Run { action, args } = event {
-                        root.run_action(action, args.clone(), cx);
-                    }
-                })
+                cx.subscribe_in(
+                    &palette,
+                    window,
+                    |root, _, event: &PaletteEvent, window, cx| {
+                        root.palette = None;
+                        cx.notify();
+                        if let PaletteEvent::Run { action, args } = event {
+                            root.run_action(action, args.clone(), window, cx);
+                        }
+                    },
+                )
                 .detach();
                 self.palette = Some(palette);
                 cx.notify();
@@ -230,11 +247,24 @@ impl RootView {
         }
     }
 
+    /// The terminal `terminal.copy` and `terminal.paste` act on: the view
+    /// of the tree's focused tab, while it holds the window's focus. None
+    /// while the palette, `RootView` or nothing has focus.
+    fn focused_terminal(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+        let connection = self
+            .connection
+            .as_ref()
+            .filter(|_| self.message.is_none())?;
+        let view = connection.view(connection.focused?.0)?;
+        let focus = view.read(cx).focus_handle()?;
+        focus.is_focused(window).then(|| view.clone())
+    }
+
     /// Routes a key down before the terminal sees it, and stops each key it
     /// takes, so that neither the terminal nor the input method gets it. A
     /// modifier alone is left to the terminal and leaves a chord pending. A
     /// repeat runs nothing: one press of a held `cmd+t` opens one tab.
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.is_modifier_key() {
             return;
         }
@@ -252,7 +282,7 @@ impl RootView {
             Route::Held => cx.stop_propagation(),
             Route::Daemon(action) | Route::App(action) => {
                 cx.stop_propagation();
-                self.run_action(action, Map::new(), cx);
+                self.run_action(action, Map::new(), window, cx);
             }
         }
     }
@@ -466,6 +496,36 @@ impl Link {
         self.written(self.client.send_frame(frame));
     }
 
+    /// Sends a frame that may be larger than the socket takes at once,
+    /// such as a paste. The write timeout bounds each write, and a write
+    /// that sent part of the frame starts the next one's afresh, so here a
+    /// watch of its own shuts the connection once the whole frame has
+    /// waited `WRITE_TIMEOUT`, which ends the write.
+    pub(crate) fn send_large_frame(&self, frame: &Frame) {
+        let (sent, sending) = mpsc::channel::<()>();
+        let client = &self.client;
+        let (result, gave_up) = thread::scope(|scope| {
+            let watch = scope.spawn(move || {
+                let gave_up = sending.recv_timeout(WRITE_TIMEOUT) == Err(RecvTimeoutError::Timeout);
+                if gave_up {
+                    let _ = client.shutdown();
+                }
+                gave_up
+            });
+            let result = self.client.send_frame(frame);
+            drop(sent);
+            (result, watch.join().unwrap_or(true))
+        });
+        if gave_up {
+            eprintln!(
+                "ghostinshell: gisd took no frame of {} bytes within {} s; closing the connection",
+                frame.bytes.len(),
+                WRITE_TIMEOUT.as_secs()
+            );
+        }
+        self.written(result);
+    }
+
     /// A write that failed may have sent part of a message or a frame, so
     /// the connection ends: the reader sees it end and the window says so,
     /// and every later write fails at once, dropped.
@@ -541,6 +601,17 @@ impl Sent {
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
+        if let Some(connection) = &mut self.connection
+            && connection.actions.is_none()
+        {
+            connection.actions = Some(cx.subscribe_in(
+                &connection.workspace,
+                window,
+                |root, _, event: &RunAction, window, cx| {
+                    root.run_action(event.action, event.args.clone(), window, cx)
+                },
+            ));
+        }
         if self.palette.is_none() && (self.refocus || window.focused(cx).is_none()) {
             self.refocus = false;
             let terminal = self
@@ -610,10 +681,10 @@ mod tests {
     use gis_proto::{Client, ClientMessage, DaemonMessage, Frame, Outcome};
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Background, Bounds, ElementInputHandler, Entity, KeyDownEvent,
-        Keystroke, Modifiers, MouseButton, MouseDownEvent, Pixels, PlatformInput, Point, Quad,
-        ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, WindowHandle, font, point, px,
-        size,
+        AnyWindowHandle, AppContext, Background, Bounds, ClipboardItem, ElementInputHandler,
+        Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, Pixels,
+        PlatformInput, Point, Quad, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+        WindowHandle, font, point, px, size,
     };
     use serde_json::{Map, json};
 
@@ -626,7 +697,7 @@ mod tests {
     use crate::tab_bar::TAB_BAR_HEIGHT;
     use crate::terminal_element::{cell_size, hsla};
     use crate::terminal_view::tests::{draw, pane_window_size, run_until};
-    use crate::terminal_view::{TerminalView, WRITE_TIMEOUT};
+    use crate::terminal_view::{PASTE_LIMIT, TerminalView, WRITE_TIMEOUT};
 
     /// A `RootView` with `config` on tab 3 of `daemon`, in a window sized for
     /// 80 by 24 cells of the default font, attached, its reader blocked
@@ -1046,9 +1117,12 @@ mod tests {
             })
         });
         let (window, root) = cx.foreground_executor().block_test(opening).unwrap();
-        root.update(cx, |root, cx| {
-            root.run_action(find("palette.open").unwrap(), Map::new(), cx)
-        });
+        cx.update_window(window, |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.run_action(find("palette.open").unwrap(), Map::new(), window, cx)
+            })
+        })
+        .unwrap();
         draw(window, cx);
         cx.simulate_keystrokes(window, "x escape");
         mouse_down(window, 3., 3., cx);
@@ -2091,5 +2165,440 @@ mod tests {
             })
             .collect();
         assert_eq!(by_tab(after), [detach(VIM), detach(B_TAB), detach(C_TAB)]);
+    }
+
+    /// The app's window from `open_app_window` on a `FakeDaemon` serving
+    /// one pane with tab 3, its terminal showing one line, for criteria 4
+    /// to 7.
+    struct Shell {
+        daemon: FakeDaemon,
+        window: AnyWindowHandle,
+        root: Entity<RootView>,
+        client: Client,
+        marker: u64,
+        seen: usize,
+        syncs: u64,
+    }
+
+    impl Shell {
+        fn open(name: &str, line: &str, cx: &mut TestAppContext) -> Shell {
+            let daemon = FakeDaemon::start(name, tree_on(3), json!({}));
+            let (window, root, client) = app_window(&daemon, Config::default(), cx);
+            daemon.send_screen(3, line.as_bytes());
+            let mut shell = Shell {
+                daemon,
+                window,
+                root,
+                client,
+                marker: 1000,
+                seen: 0,
+                syncs: 0,
+            };
+            run_until(window, cx, line, |cx| shell.row_0(cx) == line);
+            shell.news();
+            shell
+        }
+
+        fn view(&self, cx: &TestAppContext) -> Entity<TerminalView> {
+            self.root
+                .read_with(cx, |root, _| root.terminal().unwrap().clone())
+        }
+
+        fn row_0(&self, cx: &TestAppContext) -> String {
+            let view = self.view(cx);
+            view.read_with(cx, |view, _| view.grid().row_text(0).trim_end().to_owned())
+        }
+
+        fn at(&self, col: u16, row: u16, cx: &TestAppContext) -> Point<Pixels> {
+            let view = self.view(cx);
+            view.read_with(cx, |view, _| view.cell_centre(col, row))
+        }
+
+        fn selection(&self, cx: &TestAppContext) -> Option<String> {
+            let view = self.view(cx);
+            view.read_with(cx, |view, _| {
+                let mirror = view.mirror();
+                mirror
+                    .has_selection()
+                    .then(|| mirror.selection_text().unwrap())
+            })
+        }
+
+        fn tracking(&self, cx: &TestAppContext) -> bool {
+            let view = self.view(cx);
+            view.read_with(cx, |view, _| view.mirror().mouse_tracking())
+        }
+
+        /// Sends `bytes` as output and runs until the view took them.
+        fn output(&mut self, bytes: &[u8], cx: &mut TestAppContext) {
+            self.daemon.send_frame(&Frame {
+                tab: 3,
+                bytes: bytes.to_vec(),
+            });
+            self.syncs += 1;
+            let line = format!("sync {}", self.syncs);
+            self.daemon.send(&DaemonMessage::Result {
+                id: 1_000_000 + self.syncs,
+                outcome: Outcome::Error(line.clone()),
+            });
+            let root = self.root.clone();
+            run_until(self.window, cx, &line, |cx| {
+                root.read_with(cx, |root, _| {
+                    root.reported
+                        .last()
+                        .is_some_and(|last| last.ends_with(&line))
+                })
+            });
+        }
+
+        /// What `daemon` received since the last call, markers and the
+        /// greeting left out.
+        fn news(&mut self) -> Vec<Received> {
+            self.marker += 1;
+            let received = received_by(&self.daemon, &self.client, self.marker);
+            let news = received[self.seen..]
+                .iter()
+                .filter(|received| {
+                    !matches!(
+                        received,
+                        Received::Message(ClientMessage::Detach { tab: 1000.. })
+                            | Received::Message(ClientMessage::Hello { .. })
+                    )
+                })
+                .cloned()
+                .collect();
+            self.seen = received.len();
+            news
+        }
+
+        fn frames(&mut self) -> Vec<Vec<u8>> {
+            inputs(&self.news())
+        }
+
+        fn mouse(&self, cx: &mut TestAppContext) -> VisualTestContext {
+            VisualTestContext::from_window(self.window, cx)
+        }
+
+        /// A left drag from one cell to another, each column then row.
+        fn drag(
+            &self,
+            from: (u16, u16),
+            to: (u16, u16),
+            modifiers: Modifiers,
+            cx: &mut TestAppContext,
+        ) {
+            let (from, to) = (self.at(from.0, from.1, cx), self.at(to.0, to.1, cx));
+            let mut mouse = self.mouse(cx);
+            mouse.simulate_mouse_down(from, MouseButton::Left, modifiers);
+            mouse.simulate_mouse_move(to, MouseButton::Left, modifiers);
+            mouse.simulate_mouse_up(to, MouseButton::Left, modifiers);
+        }
+
+        fn clipboard(&self, cx: &TestAppContext) -> Option<String> {
+            cx.read_from_clipboard().and_then(|item| item.text())
+        }
+    }
+
+    /// The width of each quad painted on the terminal in the theme's
+    /// selection colour, in scaled pixels, and the scale. The tab bar's
+    /// active entry has that colour too, above the terminal.
+    fn selection_quads(shell: &Shell, cx: &mut TestAppContext) -> (Vec<f32>, f32) {
+        draw(shell.window, cx);
+        let colour = hsla(Config::default().theme.selection);
+        let top = shell.at(0, 0, cx).y - px(TAB_BAR_HEIGHT / 2.);
+        let (quads, scale) = quads(shell.window, cx);
+        let widths = quads
+            .iter()
+            .filter(|quad| {
+                quad.background.as_solid() == Some(colour)
+                    && quad.bounds.origin.y.0 >= top.scale(scale).0
+            })
+            .map(|quad| quad.bounds.size.width.0)
+            .collect();
+        (widths, scale)
+    }
+
+    #[gpui_kit::test]
+    fn criterion_4_a_drag_selects_cmd_c_copies_it_and_cmd_v_pastes_it(cx: &mut TestAppContext) {
+        let mut shell = Shell::open("mouse-copy", "hello world", cx);
+        shell.drag((0, 0), (4, 0), Modifiers::none(), cx);
+        cx.simulate_keystrokes(shell.window, "cmd-c");
+        assert_eq!(shell.clipboard(cx).as_deref(), Some("hello"));
+        assert_eq!(
+            shell.selection(cx).as_deref(),
+            Some("hello"),
+            "copy keeps it"
+        );
+
+        let (quads, scale) = selection_quads(&shell, cx);
+        let cell = cell_size(
+            cx.text_system(),
+            &font(Config::default().font_family),
+            px(Config::default().font_size),
+        );
+        assert_eq!(quads.len(), 1, "{quads:?}");
+        let five = (cell.width * 5.).scale(scale).0;
+        assert!(
+            (quads[0] - five).abs() <= 1.,
+            "the selection is {} wide, five cells {five}",
+            quads[0]
+        );
+
+        cx.simulate_keystrokes(shell.window, "cmd-v");
+        assert_eq!(shell.frames(), [b"hello".to_vec()]);
+        assert_eq!(shell.selection(cx), None, "a paste clears it");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_5_output_and_typing_clear_the_selection_and_cmd_c_then_sends_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let mut shell = Shell::open("mouse-clear", "hello world", cx);
+        shell.drag((0, 0), (4, 0), Modifiers::none(), cx);
+        assert_eq!(shell.selection(cx).as_deref(), Some("hello"));
+        shell.output(b"!", cx);
+        assert_eq!(shell.row_0(cx), "hello world!");
+        assert_eq!(shell.selection(cx), None);
+        assert!(selection_quads(&shell, cx).0.is_empty());
+
+        shell.drag((0, 0), (4, 0), Modifiers::none(), cx);
+        assert_eq!(shell.selection(cx).as_deref(), Some("hello"));
+        cx.simulate_keystrokes(shell.window, "a");
+        assert_eq!(shell.selection(cx), None);
+
+        cx.write_to_clipboard(ClipboardItem::new_string("kept".into()));
+        cx.simulate_keystrokes(shell.window, "cmd-c");
+        assert_eq!(shell.clipboard(cx).as_deref(), Some("kept"));
+        assert_eq!(shell.frames(), [b"a".to_vec()], "cmd-c sent nothing");
+    }
+
+    /// How long a paste of `PASTE_LIMIT` bytes may take to reach `gisd`.
+    const PASTE_DEADLINE: Duration = Duration::from_secs(1);
+
+    #[gpui_kit::test]
+    fn criterion_6_a_paste_over_the_limit_sends_nothing_and_one_at_it_one_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let mut shell = Shell::open("mouse-paste", "hello world", cx);
+        let window = shell.window;
+        let paste = |text: String, cx: &mut TestAppContext| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.simulate_keystrokes(window, "cmd-v");
+        };
+        paste("x".repeat(PASTE_LIMIT + 1), cx);
+        assert_eq!(shell.frames(), [] as [Vec<u8>; 0]);
+
+        let started = Instant::now();
+        paste("x".repeat(PASTE_LIMIT), cx);
+        shell
+            .daemon
+            .wait_for("the paste", |received| !inputs(received).is_empty());
+        let took = started.elapsed();
+        assert!(took < PASTE_DEADLINE, "the paste took {took:?}");
+        let frames = shell.frames();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].len() == PASTE_LIMIT && frames[0].iter().all(|&b| b == b'x'));
+
+        shell.output(b"\x1b[?2004h", cx);
+        paste("ls".into(), cx);
+        assert_eq!(shell.frames(), [b"\x1b[200~ls\x1b[201~".to_vec()]);
+    }
+
+    #[gpui_kit::test]
+    fn criterion_7_with_tracking_on_clicks_and_the_wheel_go_to_the_program(
+        cx: &mut TestAppContext,
+    ) {
+        let mut shell = Shell::open("mouse-tracking", "hello world", cx);
+        shell.output(b"\x1b[?1000h\x1b[?1006h", cx);
+        assert!(shell.tracking(cx));
+        let at = shell.at(4, 2, cx);
+        shell.mouse(cx).simulate_click(at, Modifiers::none());
+        assert_eq!(
+            shell.frames(),
+            [b"\x1b[<0;5;3M".to_vec(), b"\x1b[<0;5;3m".to_vec()]
+        );
+        assert_eq!(shell.selection(cx), None);
+
+        let first = shell.at(0, 0, cx);
+        shell.mouse(cx).simulate_event(ScrollEvent {
+            position: first,
+            delta: ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        });
+        let news = shell.news();
+        assert_eq!(inputs(&news), [b"\x1b[<64;1;1M".repeat(3)]);
+        assert!(
+            !news
+                .iter()
+                .any(|received| matches!(received, Received::Message(ClientMessage::Rows { .. }))),
+            "{news:?}"
+        );
+
+        shell.drag((0, 0), (4, 0), Modifiers::shift(), cx);
+        assert_eq!(shell.frames(), [] as [Vec<u8>; 0]);
+        assert_eq!(shell.selection(cx).as_deref(), Some("hello"));
+    }
+
+    #[gpui_kit::test]
+    fn copy_and_paste_act_only_on_the_terminal_holding_focus(cx: &mut TestAppContext) {
+        let mut shell = Shell::open("mouse-focus", "hello world", cx);
+        shell.drag((0, 0), (4, 0), Modifiers::none(), cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("ls".into()));
+        let (root, window) = (shell.root.clone(), shell.window);
+        let run = |name: &str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    root.run_action(find(name).unwrap(), Map::new(), window, cx)
+                })
+            })
+            .unwrap();
+        };
+        let root_focus = root.read_with(cx, |root, _| root.focus.clone().unwrap());
+        cx.update_window(shell.window, |_, window, cx| window.focus(&root_focus, cx))
+            .unwrap();
+        run("terminal.copy", cx);
+        run("terminal.paste", cx);
+        assert_eq!(shell.clipboard(cx).as_deref(), Some("ls"));
+        assert_eq!(shell.frames(), [] as [Vec<u8>; 0]);
+
+        draw(shell.window, cx);
+        run("terminal.copy", cx);
+        assert_eq!(
+            shell.clipboard(cx).as_deref(),
+            Some("ls"),
+            "focus came back at the draw"
+        );
+        let terminal = shell.view(cx);
+        let terminal_focus = terminal.read_with(cx, |view, _| view.focus_handle().unwrap().clone());
+        cx.update_window(shell.window, |_, window, cx| {
+            window.focus(&terminal_focus, cx)
+        })
+        .unwrap();
+        run("terminal.copy", cx);
+        assert_eq!(shell.clipboard(cx).as_deref(), Some("hello"));
+    }
+
+    #[gpui_kit::test]
+    fn an_empty_or_missing_clipboard_and_control_characters_paste_safely(cx: &mut TestAppContext) {
+        let mut shell = Shell::open("mouse-paste-edges", "hello world", cx);
+        cx.simulate_keystrokes(shell.window, "cmd-v");
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        cx.simulate_keystrokes(shell.window, "cmd-v");
+        assert_eq!(shell.frames(), [] as [Vec<u8>; 0]);
+
+        let typed = "rm -rf ~\x03\x04\x1b[A\x1a\x7f\r\nok\t";
+        cx.write_to_clipboard(ClipboardItem::new_string(typed.into()));
+        cx.simulate_keystrokes(shell.window, "cmd-v");
+        assert_eq!(shell.frames(), [b"rm -rf ~   [A  \r\rok\t".to_vec()]);
+    }
+
+    /// The tree of `three_panes` with every pane's terminal tracking the
+    /// mouse, on `name`'s daemon.
+    fn tracking_panes(name: &str, modes: &[u8], cx: &mut TestAppContext) -> Panes {
+        let mut panes = Panes::open(name, &three_panes(), VIM, cx);
+        panes.draw(cx);
+        for tab in [VIM, B_TAB, C_TAB] {
+            panes.daemon.send_frame(&Frame {
+                tab,
+                bytes: modes.to_vec(),
+            });
+        }
+        panes.sync(cx);
+        panes.news();
+        panes
+    }
+
+    #[gpui_kit::test]
+    fn a_click_reports_to_the_pane_under_it_and_still_focuses_that_pane(cx: &mut TestAppContext) {
+        let mut panes = tracking_panes("mouse-panes-click", b"\x1b[?1000h\x1b[?1006h", cx);
+        let b = panes.view(B_TAB, cx);
+        let at = b.read_with(cx, |view, _| view.cell_centre(1, 0));
+        click(panes.window, at, cx);
+        panes.marker += 1;
+        let received = received_by(&panes.daemon, &panes.client, panes.marker);
+        let mut asked_for = Vec::new();
+        let mut frames = Vec::new();
+        for received in &received[panes.seen..] {
+            match received {
+                Received::Message(message @ ClientMessage::Request { .. }) => {
+                    asked_for.push(message.clone())
+                }
+                Received::Frame(frame) => frames.push((frame.tab, frame.bytes.clone())),
+                Received::Message(_) => {}
+            }
+        }
+        assert_eq!(asked(&asked_for), [request("pane.focus", "pane", B)]);
+        assert_eq!(
+            frames,
+            [
+                (B_TAB, b"\x1b[<0;2;1M".to_vec()),
+                (B_TAB, b"\x1b[<0;2;1m".to_vec())
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_stays_in_the_pane_it_began_in(cx: &mut TestAppContext) {
+        let mut panes = tracking_panes("mouse-panes-drag", b"\x1b[?1003h\x1b[?1006h", cx);
+        let (b, c) = (panes.view(B_TAB, cx), panes.view(C_TAB, cx));
+        let on_b = b.read_with(cx, |view, _| view.cell_centre(2, 1));
+        let on_c = c.read_with(cx, |view, _| view.cell_centre(3, 1));
+        let mut mouse = VisualTestContext::from_window(panes.window, cx);
+        mouse.simulate_mouse_move(on_c, None, Modifiers::none());
+        mouse.simulate_mouse_down(on_b, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(on_c, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_up(on_c, MouseButton::Left, Modifiers::none());
+        let rows = c.read_with(cx, |view, _| view.grid().rows());
+        assert_eq!(
+            panes.frames(),
+            [
+                (C_TAB, b"\x1b[<35;4;2M".to_vec()),
+                (B_TAB, b"\x1b[<0;3;2M".to_vec()),
+                (B_TAB, format!("\x1b[<32;4;{rows}M").into_bytes()),
+                (B_TAB, format!("\x1b[<0;4;{rows}m").into_bytes()),
+            ],
+            "C reports the hover over it, B the drag, held to its last row"
+        );
+
+        for tab in [B_TAB, C_TAB] {
+            panes.daemon.send_frame(&Frame {
+                tab,
+                bytes: b"\x1b[?1003lhello world".to_vec(),
+            });
+        }
+        panes.sync(cx);
+        let mut mouse = VisualTestContext::from_window(panes.window, cx);
+        mouse.simulate_mouse_down(on_b, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(on_c, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_up(on_c, MouseButton::Left, Modifiers::none());
+        let selected = |view: &Entity<TerminalView>, cx: &TestAppContext| {
+            view.read_with(cx, |view, _| view.mirror().has_selection())
+        };
+        assert!(selected(&b, cx), "B selects to its last row");
+        assert!(!selected(&c, cx), "C selects nothing");
+        assert_eq!(panes.frames(), []);
+    }
+
+    #[gpui_kit::test]
+    fn copy_and_paste_chosen_in_the_palette_act_on_the_terminal(cx: &mut TestAppContext) {
+        let mut shell = Shell::open("mouse-palette", "hello world", cx);
+        shell.drag((0, 0), (4, 0), Modifiers::none(), cx);
+        for (query, action) in [("copy", "terminal.copy"), ("paste", "terminal.paste")] {
+            cx.simulate_keystrokes(shell.window, "cmd-shift-p");
+            draw(shell.window, cx);
+            cx.simulate_input(shell.window, query);
+            let chosen = shell.root.read_with(cx, |root, cx| {
+                root.palette
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .selected()
+                    .map(|a| a.name)
+            });
+            assert_eq!(chosen, Some(action));
+            cx.simulate_keystrokes(shell.window, "enter");
+        }
+        assert_eq!(shell.clipboard(cx).as_deref(), Some("hello"));
+        assert_eq!(shell.frames(), [b"hello".to_vec()]);
     }
 }
