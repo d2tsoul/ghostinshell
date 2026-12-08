@@ -12,21 +12,76 @@ use gis_proto::Client;
 use serde_json::{Map, json};
 
 /// The budgets of `docs/ARCHITECTURE.md`, in MB of 1,048,576 bytes.
-const BUDGETS: [(&str, f64); 5] = [
-    ("app-idle", 150.0),
-    ("gisd-idle", 30.0),
-    ("terminal-full", 18.0),
-    ("output-2gb", 5.0),
-    ("tabs-1000", 5.0),
+const BUDGETS: [(&str, f64, Bound); 5] = [
+    ("app-idle", 150.0, Bound::AtMost),
+    ("gisd-idle", 30.0, Bound::AtMost),
+    ("terminal-full", 18.0, Bound::AtMost),
+    ("output-2gb", 5.0, Bound::Within),
+    ("tabs-1000", 5.0, Bound::Within),
 ];
+
+/// How a measure meets its budget.
+#[derive(Clone, Copy)]
+enum Bound {
+    AtMost,
+    /// For a growth in halves: a drop in one half lowers the measure by
+    /// twice the drop, so a measure below −budget may hide a leak.
+    Within,
+}
+
+/// The line `make soak` prints for one measure, and whether it meets its budget.
+fn summary(name: &str, measure: f64, budget: f64, bound: Bound) -> (String, bool) {
+    let ok = match bound {
+        Bound::AtMost => measure <= budget,
+        Bound::Within => (-budget..=budget).contains(&measure),
+    };
+    let verdict = if ok { "ok" } else { "FAIL" };
+    (
+        format!("{name} {measure:.1} MB budget {budget} MB {verdict}"),
+        ok,
+    )
+}
+
+/// A workload's growth in halves, in MB: the floor after each half less
+/// the floor before it.
+struct Growth {
+    first: f64,
+    second: f64,
+}
+
+impl Growth {
+    fn new([before, between, after]: [f64; 3]) -> Growth {
+        Growth {
+            first: between - before,
+            second: after - between,
+        }
+    }
+
+    /// Twice the lesser half. A steady leak shows in both halves; a
+    /// one-time step, such as the GPU's second frame set, shows in one.
+    fn measure(&self) -> f64 {
+        2.0 * self.first.min(self.second)
+    }
+
+    fn log(&self, name: &str) {
+        eprintln!(
+            "soak: {name} (MB): first half {:.2}, second half {:.2}, whole {:.2}, \
+             twice the lesser {:.2}",
+            self.first,
+            self.second,
+            self.first + self.second,
+            self.measure(),
+        );
+    }
+}
 
 const FULL_TERMINALS: usize = 10;
 const OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const SETTLED_MB: f64 = 1.0;
 const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
-const MORE_OUTPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const HALF_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
 const WARM_UP_TABS: usize = 10;
-const MANY_TABS: usize = 1000;
+const HALF_TABS: usize = 500;
 const READINGS: usize = 30;
 const READING_INTERVAL: Duration = Duration::from_secs(1);
 const FOOTPRINT: &str = "/usr/bin/footprint";
@@ -46,7 +101,7 @@ const MORE_OUTPUT: Duration = Duration::from_secs(750);
 const FLOOR: Duration = Duration::from_secs(75);
 /// One `vmmap -summary` after each floor's readings: 2 to 3.5 s on GitHub's runner.
 const HEAP: Duration = Duration::from_secs(10);
-const FLOORS: u64 = 4;
+const FLOORS: u64 = 6;
 const WARM_UP: Duration = Duration::from_secs(30);
 const TABS: Duration = Duration::from_secs(360);
 /// How long `stop` waits for `gisd` to read as stopped after `SIGSTOP`.
@@ -289,16 +344,21 @@ impl Soak {
     }
 
     /// Makes `shell` print `bytes` of 80-column lines through its `TRAPUSR1`,
-    /// and waits until it has.
-    fn print(&self, shell: u32, bytes: u64, limit: Duration) {
+    /// waits until it has, and gives the time it took.
+    fn print(&self, shell: u32, bytes: u64, limit: Duration) -> Duration {
+        let start = Instant::now();
+        let printed = self.home().join(format!("printed-{bytes}"));
+        if printed.exists() {
+            fs::remove_file(&printed).unwrap();
+        }
         fs::write(self.home().join("bytes"), bytes.to_string()).unwrap();
         self.signal_shell(shell, libc::SIGUSR1);
-        let printed = self.home().join(format!("printed-{bytes}"));
         self.wait_for(
             &format!("shell {shell} to print {bytes} bytes"),
             limit,
             || printed.exists().then_some(()),
         );
+        start.elapsed()
     }
 
     /// The measure at one floor: the app's figure plus `gisd`'s least
@@ -340,11 +400,12 @@ impl Soak {
         let figure = least.outside_mb() + mb(heap.allocated);
         eprintln!(
             "soak: floor {what} (MB): app phys_footprint {:.2}, IOSurface {:.2}, \
-             malloc dirty {:.2}, least reading {:.2}, BYTES ALLOCATED {:.2}, \
-             FRAG SIZE {:.2}, app's figure {figure:.2}, gisd least {:.2}",
+             malloc dirty {:.2}, (graphics) {:.2}, least reading {:.2}, \
+             BYTES ALLOCATED {:.2}, FRAG SIZE {:.2}, app's figure {figure:.2}, gisd least {:.2}",
             mb(least.phys_footprint),
             mb(least.iosurface),
             mb(least.malloc),
+            mb(least.graphics),
             least.outside_mb(),
             mb(heap.allocated),
             mb(heap.frag),
@@ -396,10 +457,11 @@ impl Soak {
 
     /// Opens `count` terminal tabs one after another, each closed once its
     /// shell has run the soak's `.zshrc` and is about to print its prompt,
-    /// all within `limit`. A closed tab's shell has been reaped by `gisd`,
-    /// so it leaves the soak's record.
-    fn open_and_close(&self, client: &mut Client, count: usize, limit: Duration) {
-        let deadline = Instant::now() + limit;
+    /// all within `limit`, and gives the time they took. A closed tab's
+    /// shell has been reaped by `gisd`, so it leaves the soak's record.
+    fn open_and_close(&self, client: &mut Client, count: usize, limit: Duration) -> Duration {
+        let start = Instant::now();
+        let deadline = start + limit;
         for _ in 0..count {
             let opened = client.request("tab.new-terminal", Map::new()).unwrap();
             let tab = opened["tab"]
@@ -426,6 +488,7 @@ impl Soak {
                 .shells
                 .retain(|&pid| pid != shell);
         }
+        start.elapsed()
     }
 
     /// The window `gis tree` prints, on the soak's socket and config, and
@@ -537,12 +600,18 @@ struct AppReading {
     iosurface: u64,
     /// The Dirty columns of every row whose category names malloc, in any case.
     malloc: u64,
+    /// The Dirty columns of every row whose category ends in "(graphics)",
+    /// printed for information only.
+    graphics: u64,
 }
 
 impl AppReading {
     fn parse(footprint: &str) -> Result<AppReading, String> {
-        let (mut iosurface, mut malloc) = (None, None);
+        let (mut iosurface, mut malloc, mut graphics) = (None, None, 0);
         for (dirty, category) in footprint.lines().filter_map(category_row) {
+            if category.ends_with("(graphics)") {
+                graphics += dirty;
+            }
             if category == "IOSurface" {
                 iosurface = Some(dirty);
             }
@@ -554,6 +623,7 @@ impl AppReading {
             phys_footprint: phys_footprint(footprint)?,
             iosurface: iosurface.ok_or("printed no IOSurface row")?,
             malloc: malloc.ok_or("printed no malloc row")?,
+            graphics,
         })
     }
 
@@ -697,9 +767,13 @@ fn soak() {
     let gisd_idle = resident_mb(gisd);
 
     fs::write(soak.home().join("go"), "").unwrap();
+    let mut shown = None;
     for _ in 0..FULL_TERMINALS {
-        client.request("tab.new-terminal", Map::new()).unwrap();
-        soak.tree(&mut client);
+        let opened = client.request("tab.new-terminal", Map::new()).unwrap();
+        let tab = opened["tab"]
+            .as_u64()
+            .expect("tab.new-terminal gives the tab");
+        shown = shell_of(&soak.tree(&mut client), tab);
     }
     eprintln!(
         "soak: shells {:?}",
@@ -728,28 +802,38 @@ fn soak() {
     let terminal_full = (full - app_idle - gisd_idle) / FULL_TERMINALS as f64;
 
     fs::remove_file(soak.home().join("go")).unwrap();
+    // The app shows only its pane's active tab: the last tab opened.
+    let shell = shown.expect("the last tab opened has a shell in the tree");
     soak.print(shell, OUTPUT_BYTES, FILL);
     let filled = soak.floor("after the first 64 MB", app, gisd);
-    soak.print(shell, MORE_OUTPUT_BYTES, MORE_OUTPUT);
-    let output_2gb = soak.floor("after 2 GB more", app, gisd) - filled;
+    let took = soak.print(shell, HALF_OUTPUT_BYTES, MORE_OUTPUT);
+    let half = soak.floor("after 1 GiB more", app, gisd);
+    soak.print(shell, HALF_OUTPUT_BYTES, MORE_OUTPUT.saturating_sub(took));
+    let output_2gb = Growth::new([filled, half, soak.floor("after 2 GiB more", app, gisd)]);
+    output_2gb.log("output-2gb");
 
     let gis = bundle.join("gis");
     let before = soak.tabs_and_shells(&gis, gisd);
     soak.open_and_close(&mut client, WARM_UP_TABS, WARM_UP);
     let warm = soak.floor("after the warm-up tabs", app, gisd);
-    soak.open_and_close(&mut client, MANY_TABS, TABS);
-    let tabs_1000 = soak.floor("after 1,000 tabs", app, gisd) - warm;
+    let took = soak.open_and_close(&mut client, HALF_TABS, TABS);
+    let half = soak.floor("after 500 tabs", app, gisd);
+    soak.open_and_close(&mut client, HALF_TABS, TABS.saturating_sub(took));
+    let tabs_1000 = Growth::new([warm, half, soak.floor("after 1,000 tabs", app, gisd)]);
+    tabs_1000.log("tabs-1000");
     let after = soak.tabs_and_shells(&gis, gisd);
 
     let mut over = Vec::new();
-    for ((name, budget), measure) in
-        BUDGETS
-            .into_iter()
-            .zip([app_idle, gisd_idle, terminal_full, output_2gb, tabs_1000])
-    {
-        let verdict = if measure <= budget { "ok" } else { "FAIL" };
-        println!("{name} {measure:.1} MB budget {budget} MB {verdict}");
-        if measure > budget {
+    for ((name, budget, bound), measure) in BUDGETS.into_iter().zip([
+        app_idle,
+        gisd_idle,
+        terminal_full,
+        output_2gb.measure(),
+        tabs_1000.measure(),
+    ]) {
+        let (line, ok) = summary(name, measure, budget, bound);
+        println!("{line}");
+        if !ok {
             over.push(name);
         }
     }
@@ -984,8 +1068,11 @@ fn a_reading_leaves_out_iosurface_and_every_malloc_row_in_any_case() {
             phys_footprint: 44_468_480,
             iosurface: 8_044_544,
             malloc: 21_905_408 + 606_208 + 262_144 + 16_384,
+            graphics: 6_356_992,
         })
     );
+    let no_graphics = RUNNER_FOOTPRINT.replace("(graphics)", "");
+    assert_eq!(AppReading::parse(&no_graphics).unwrap().graphics, 0);
     assert_eq!(phys_footprint(MAC_FOOTPRINT), Ok(1_294_576));
     let malloc: u64 = MAC_FOOTPRINT
         .lines()
@@ -1055,4 +1142,43 @@ fn sizes_read_as_vmmap_writes_them() {
     assert_eq!(bytes("1.5G"), Some(1_610_612_736));
     assert_eq!(bytes("3264"), Some(3264));
     assert_eq!(bytes("ALLOCATED"), None);
+}
+
+#[test]
+fn growth_in_halves_is_twice_the_lesser_and_ok_only_within_the_budget() {
+    for (floors, line, ok) in [
+        (
+            [90.0, 96.36, 96.36],
+            "output-2gb 0.0 MB budget 5 MB ok",
+            true,
+        ),
+        (
+            [90.0, 98.23, 106.33],
+            "output-2gb 16.2 MB budget 5 MB FAIL",
+            false,
+        ),
+        (
+            [90.0, 87.0, 95.0],
+            "output-2gb -6.0 MB budget 5 MB FAIL",
+            false,
+        ),
+    ] {
+        let measure = Growth::new(floors).measure();
+        assert_eq!(
+            summary("output-2gb", measure, 5.0, Bound::Within),
+            (line.to_owned(), ok)
+        );
+    }
+}
+
+#[test]
+fn gho_25_lines_are_ok_at_or_under_the_budget_at_any_drop() {
+    assert_eq!(
+        summary("gisd-idle", -40.0, 30.0, Bound::AtMost),
+        ("gisd-idle -40.0 MB budget 30 MB ok".to_owned(), true)
+    );
+    assert_eq!(
+        summary("gisd-idle", 30.04, 30.0, Bound::AtMost),
+        ("gisd-idle 30.0 MB budget 30 MB FAIL".to_owned(), false)
+    );
 }
