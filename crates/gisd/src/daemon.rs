@@ -92,8 +92,8 @@ impl Daemon {
     }
 
     /// Closes the tab, and its pane and workspace when last. Their sessions
-    /// end after the lock is released: a closing shell has a grace period,
-    /// and only this request waits for it.
+    /// end after the lock is released, whoever else still holds them: a
+    /// closing shell has a grace period, and only this request waits for it.
     fn tab_close(&self, tab: Option<TabId>) -> Result<Value, String> {
         let closed: Vec<Arc<Session>> = {
             let mut state = self.state();
@@ -102,7 +102,9 @@ impl Daemon {
                 .filter_map(|tab| state.sessions.remove(tab))
                 .collect()
         };
-        drop(closed);
+        for session in closed {
+            session.end();
+        }
         Ok(json!({}))
     }
 
@@ -388,6 +390,18 @@ mod tests {
         wait_for(Duration::from_secs(2), "the second shell exits", || {
             !running(second_pid)
         });
+    }
+
+    #[test]
+    fn closing_a_tab_ends_its_shell_while_another_holds_its_session() {
+        let test = Test::new();
+        let tab = test.tab("workspace.new");
+        let pid = test.pid(tab);
+        let held = test.daemon.session(tab).unwrap();
+
+        test.ok("tab.close", json!({"tab": tab.0}));
+        wait_for(Duration::from_secs(2), "the shell exits", || !running(pid));
+        assert!(held.subscribe().is_ok(), "the held session still answers");
     }
 
     #[test]

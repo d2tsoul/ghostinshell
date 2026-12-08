@@ -44,7 +44,8 @@ impl Connection {
     }
 
     /// Sizes the tab to the client, then a thread of its own sends `screen`,
-    /// each output frame and `exited`.
+    /// each output frame and `exited`. No session is held while writing to
+    /// the client, which may not be reading.
     pub fn attach(&mut self, daemon: &Daemon, tab: u64, cols: u16, rows: u16) -> io::Result<()> {
         let Some(session) = daemon.session(TabId(tab)) else {
             return self.gone(tab);
@@ -52,11 +53,13 @@ impl Connection {
         self.detach_quietly(tab);
         // A program that has ended has no PTY to size; it still has a screen.
         let _ = session.resize(cols, rows);
-        let Ok((id, screen, events)) = session.subscribe() else {
+        let subscribed = session.subscribe();
+        let session = Arc::downgrade(&session);
+        let Ok((id, screen, events)) = subscribed else {
             return self.gone(tab);
         };
         let attachment = Attachment {
-            session: Arc::downgrade(&session),
+            session,
             subscription: Arc::new(Mutex::new(Some(id))),
         };
         let forward = Forward {
@@ -69,7 +72,7 @@ impl Connection {
             .name(format!("gisd-attach-{tab}"))
             .spawn(move || forward.run(screen, events));
         if let Err(err) = started {
-            session.unsubscribe(id);
+            attachment.end();
             return Err(err);
         }
         self.attached.insert(tab, attachment);
@@ -95,7 +98,8 @@ impl Connection {
     }
 
     /// Answers with the scrollback rows `from..from + count` that exist, row
-    /// 0 the oldest, and their number as `count`.
+    /// 0 the oldest, and their number as `count`. The session is let go
+    /// before the answer is written to the client, which may not be reading.
     pub fn rows(
         &self,
         daemon: &Daemon,
@@ -118,6 +122,7 @@ impl Connection {
                 Ok((count, terminal.history_rows(from, count)?))
             })
         };
+        drop(session);
         let (count, bytes) = match read {
             Ok(read) => read,
             Err(err) => {
@@ -223,12 +228,15 @@ impl Forward {
         }
     }
 
+    /// Takes the session before the subscription's lock, so the lock is
+    /// released before the session is let go.
     fn subscribe_again(&self) -> Again {
+        let session = self.session.upgrade();
         let mut subscription = lock(&self.subscription);
         if subscription.is_none() {
             return Again::Detached;
         }
-        match self.session.upgrade().map(|session| session.subscribe()) {
+        match session.as_ref().map(|session| session.subscribe()) {
             Some(Ok((id, screen, events))) => {
                 *subscription = Some(id);
                 Again::Subscribed(screen, events)

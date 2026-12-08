@@ -20,16 +20,18 @@ pub enum SessionEvent {
 }
 
 /// One program on a PTY, the `Terminal` it draws into, and the one thread
-/// that reads the PTY. Closing or dropping it ends the program, reaps it,
-/// joins the thread and closes both PTY descriptors.
+/// that reads the PTY. `end` ends the program, reaps it and joins the
+/// thread, whoever else holds the session; dropping it also closes both
+/// PTY descriptors.
 pub struct Session {
     pty: Arc<Mutex<Pty>>,
     terminal: Arc<Mutex<Terminal>>,
     input: PtyInput,
-    reader: Option<JoinHandle<()>>,
+    /// Taken by the one `end` that runs, and held while it runs.
+    reader: Mutex<Option<JoinHandle<()>>>,
     /// Dropped to stop the reader, which polls the other end; a byte
     /// written to it wakes the reader to write waiting input.
-    stop: Option<UnixStream>,
+    stop: Mutex<Option<UnixStream>>,
     pid: u32,
     subscribers: Arc<Mutex<Subscribers>>,
 }
@@ -98,8 +100,8 @@ impl Session {
             pty,
             terminal,
             input,
-            reader: Some(reader),
-            stop: Some(stop),
+            reader: Mutex::new(Some(reader)),
+            stop: Mutex::new(Some(stop)),
             pid,
             subscribers,
         };
@@ -108,8 +110,12 @@ impl Session {
 
     /// Writes typed input without waiting for the program to read it. What
     /// the PTY has no room for waits, up to `INPUT_LIMIT` bytes, and the
-    /// reader thread writes it as the program reads; the rest is dropped.
+    /// reader thread writes it as the program reads; the rest is dropped,
+    /// as is all input once the program has ended.
     pub fn write_input(&self, bytes: &[u8]) -> io::Result<()> {
+        if lock(&self.subscribers).ended.is_some() {
+            return Ok(());
+        }
         let mut input = lock(&self.input.0);
         let idle = input.waiting.is_empty();
         let written = if idle {
@@ -122,7 +128,7 @@ impl Session {
         input.waiting.extend(&rest[..rest.len().min(room)]);
         let wake = idle && !input.waiting.is_empty();
         drop(input);
-        if wake && let Some(mut stop) = self.stop.as_ref() {
+        if wake && let Some(mut stop) = lock(&self.stop).as_ref() {
             // Full only when a wake is already pending.
             let _ = stop.write(&[0]);
         }
@@ -190,19 +196,29 @@ impl Session {
         lock(&self.terminal)
     }
 
+    /// Ends the program within its grace period, reaps it and joins the
+    /// reader, however many others hold this session. It runs once: a call
+    /// racing it returns when it has. Afterwards `subscribe` gives `Exited`
+    /// at once, input is dropped, and the screen and scrollback stay.
+    pub fn end(&self) {
+        let mut reader = lock(&self.reader);
+        let Some(running) = reader.take() else {
+            return;
+        };
+        pty::end(self.pid, |signal| lock(&self.pty).signal(signal));
+        // The child has exited or been killed, but a process it started can
+        // still hold the PTY open, so the reader may never see the end of
+        // its output. Waking it ends its read; it then reaps the child.
+        drop(lock(&self.stop).take());
+        let _ = running.join();
+    }
+
     pub fn close(self) {}
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        pty::end(self.pid, |signal| lock(&self.pty).signal(signal));
-        // The child has exited or been killed, but a process it started can
-        // still hold the PTY open, so the reader may never see the end of
-        // its output. Waking it ends its read; it then reaps the child.
-        drop(self.stop.take());
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        self.end();
     }
 }
 
@@ -369,7 +385,11 @@ fn woken(mut stop: &UnixStream) -> bool {
 /// Sets `O_NONBLOCK` on `fd`'s open file, which the PTY's reader and writer
 /// share: portable-pty duplicates them from the master.
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: F_GETFL reads the flags of `fd`, which the `Pty` keeps open
+    // while the session lives, and touches no memory of ours.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: F_SETFL on that same open descriptor sets its status flags
+    // only; it takes an int and touches no memory of ours.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -659,10 +679,12 @@ mod tests {
         while !String::from_utf8_lossy(&tail).contains("44-done") {
             let left = deadline.saturating_duration_since(Instant::now());
             match events.recv_timeout(left) {
-                Ok(SessionEvent::Output(bytes)) => tail.extend(bytes),
+                Ok(SessionEvent::Output(bytes)) => {
+                    tail.drain(..tail.len().saturating_sub(64));
+                    tail.extend(bytes);
+                }
                 other => panic!("no 44-done within 30 s: {other:?}"),
             }
-            tail.drain(..tail.len().saturating_sub(64));
         }
 
         let queued = stalled.try_iter().count();
@@ -684,6 +706,54 @@ mod tests {
         let (_, _, subscribed) = session.subscribe().unwrap();
         assert_eq!(subscribed.try_recv(), Ok(SessionEvent::Exited(4)));
         assert_eq!(subscribed.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn end_ends_the_shell_whoever_else_holds_the_session() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        session.write_input(b"echo $((30+3))-ready\r").unwrap();
+        read_until_contains(&events, "33-ready");
+        let session = Arc::new(session);
+        let (_, _, attached) = session.subscribe().unwrap();
+        let pid = session.pid() as libc::pid_t;
+
+        let started = Instant::now();
+        let (ended, done) = channel();
+        for _ in 0..3 {
+            let (session, ended) = (Arc::clone(&session), ended.clone());
+            std::thread::spawn(move || {
+                session.end();
+                let _ = ended.send(());
+            });
+        }
+        for _ in 0..3 {
+            let left = Duration::from_secs(2).saturating_sub(started.elapsed());
+            assert_eq!(
+                done.recv_timeout(left),
+                Ok(()),
+                "end did not return within 2 s while others held the session"
+            );
+        }
+        let alive = unsafe { libc::kill(pid, 0) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(
+            (alive, error),
+            (-1, Some(libc::ESRCH)),
+            "shell {pid} not reaped"
+        );
+
+        let exited = attached
+            .try_iter()
+            .find(|event| matches!(event, SessionEvent::Exited(_)));
+        assert!(exited.is_some(), "the attached subscriber got no Exited");
+        let (_, _, later) = session.subscribe().unwrap();
+        assert!(matches!(later.try_recv(), Ok(SessionEvent::Exited(_))));
+        session.write_input(b"echo gone\r").unwrap();
+        let _ = session.resize(100, 30);
+        let _ = session.cwd();
+        let screen = session.terminal().screen_bytes().unwrap();
+        assert!(String::from_utf8_lossy(&screen).contains("33-ready"));
     }
 
     /// Writes `bytes` as input on a thread of its own and checks that
