@@ -2307,6 +2307,7 @@ dependencies = [
  "gis-proto",
  "gis-term",
  "gpui-kit",
+ "image",
  "serde_json",
 ]
 

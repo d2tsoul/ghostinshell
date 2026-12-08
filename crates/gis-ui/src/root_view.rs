@@ -15,11 +15,12 @@ use gis_core::tree::{Pane, PaneId, TabId, TabKind, Tree, Workspace};
 use gis_proto::{Client, ClientMessage, DaemonMessage, Frame, Outcome};
 use gpui_kit::{
     App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, MouseDownEvent, Render,
-    SharedString, StyledText, Subscription, Task, TextLayout, Window, div, prelude::*,
+    SharedString, StyledText, Subscription, Task, TextLayout, Window, canvas, div, prelude::*,
 };
 use serde_json::{Map, Value};
 
 use crate::action::RunAction;
+use crate::background_image::BackgroundImage;
 use crate::command_palette::{CommandPalette, PaletteEvent};
 use crate::hotkeys::{Route, catalog_keymap, route, stroke_text};
 use crate::pane_view::PaneView;
@@ -122,6 +123,7 @@ impl RootView {
         inbox: DaemonInbox,
         cx: &mut Context<Self>,
     ) -> RootView {
+        BackgroundImage::install(&config, cx);
         let link = Rc::new(Link::new(client));
         let terminal = match TerminalView::new(tab, Rc::clone(&link), config.clone(), cx) {
             Ok(terminal) => cx.new(|_| terminal),
@@ -673,13 +675,24 @@ impl Render for RootView {
         let root = match (&self.message, &self.connection) {
             (None, Some(connection)) => root.flex().child(connection.sidebar.clone()).child(
                 div()
+                    .debug_selector(|| "pane-area".to_owned())
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .map(|area| match text {
                         Some(text) => area.child(text),
-                        None => area.child(connection.workspace.clone()),
+                        None => area
+                            .when(cx.has_global::<BackgroundImage>(), |area| {
+                                // Ahead of the workspace: the area's bounds
+                                // are taken before any terminal paints.
+                                area.child(
+                                    canvas(BackgroundImage::lay_out, |_, _, _, _| {})
+                                        .absolute()
+                                        .size_full(),
+                                )
+                            })
+                            .child(connection.workspace.clone()),
                     }),
             ),
             _ => root.children(text),
@@ -704,6 +717,8 @@ async fn yield_now() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use gis_config::{Config, Rgb};
@@ -714,14 +729,16 @@ mod tests {
     use gis_proto::{Client, ClientMessage, DaemonMessage, Frame, Outcome};
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Background, Bounds, ClipboardItem, ElementInputHandler,
-        Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, Pixels,
-        PlatformInput, Point, Quad, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
-        WindowHandle, font, point, px, size,
+        AnyWindowHandle, AppContext, Background, Bounds, ClipboardItem, DevicePixels,
+        ElementInputHandler, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+        MouseDownEvent, Pixels, PlatformInput, Point, Quad, RenderImage, ScrollDelta, ScrollEvent,
+        Size, TestAppContext, VisualTestContext, WindowHandle, font, point, px, size,
     };
     use serde_json::{Map, json};
 
     use super::{Asked, RootView, SENT_LIMIT, Sent};
+    use crate::background_image::BackgroundImage;
+    use crate::background_image::tests::{Folder, thirds};
     use crate::command_palette::tests::mouse_down;
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, tree_on};
     use crate::reader::{ReaderWatch, read_daemon};
@@ -3005,5 +3022,204 @@ mod tests {
             ]
         );
         assert_eq!(requests(&news), []);
+    }
+
+    /// A `Config` naming `picture` as `background-image`.
+    fn with_picture(picture: PathBuf) -> Config {
+        Config {
+            background_image: Some(picture),
+            ..Config::default()
+        }
+    }
+
+    /// The picture held and how many decodes began.
+    fn background(cx: &TestAppContext) -> (Option<Arc<RenderImage>>, usize) {
+        cx.read(|cx| {
+            let background = cx.global::<BackgroundImage>();
+            (background.picture().cloned(), background.decodes())
+        })
+    }
+
+    /// The terminals' shares painted in the last frame: the part of each
+    /// terminal's bounds painted, and the bounds the picture was laid over.
+    fn shares(cx: &TestAppContext) -> Vec<(Bounds<Pixels>, Bounds<Pixels>)> {
+        cx.read(|cx| cx.global::<BackgroundImage>().shares().to_vec())
+    }
+
+    fn in_atlas(window: AnyWindowHandle, picture: &RenderImage, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, _| window.has_image_atlas_entry(picture))
+            .unwrap()
+    }
+
+    /// The pane area's size in device pixels.
+    fn area_size(panes: &Panes, cx: &mut TestAppContext) -> Size<DevicePixels> {
+        let area = panes.bounds("pane-area", cx);
+        let scale = quads(panes.window, cx).1;
+        area.size.to_device_pixels(scale)
+    }
+
+    /// The bounds a pane of `bounds` gives its terminal.
+    fn terminal_in(pane: Bounds<Pixels>) -> Bounds<Pixels> {
+        Bounds::new(
+            pane.origin + point(px(1.), px(1. + TAB_BAR_HEIGHT)),
+            size(
+                pane.size.width - px(2.),
+                pane.size.height - px(2. + TAB_BAR_HEIGHT),
+            ),
+        )
+    }
+
+    #[gpui_kit::test]
+    fn criterion_4_one_picture_the_size_of_the_pane_area_is_decoded_and_painted(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = Folder::new("bg-c4");
+        let path = folder.0.join("thirds.png");
+        thirds(&path);
+        let panes = Panes::open_with("picture-once", &three_panes(), VIM, with_picture(path), cx);
+        let (picture, decodes) = background(cx);
+        let picture = picture.expect("a picture is held");
+        assert_eq!(decodes, 1);
+        assert_eq!(picture.size(0), area_size(&panes, cx));
+        assert!(in_atlas(panes.window, &picture, cx));
+
+        let (quads, _) = quads(panes.window, cx);
+        let background: Background = hsla(Config::default().theme.background).into();
+        assert!(
+            quads.iter().all(|quad| quad.background != background),
+            "the terminals paint the picture in place of the theme's background"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn each_terminal_paints_its_share_of_one_picture_laid_over_the_pane_area(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = Folder::new("bg-shares");
+        let path = folder.0.join("thirds.png");
+        thirds(&path);
+        let tree = three_panes();
+        let mut panes = Panes::open_with("picture-shares", &tree, VIM, with_picture(path), cx);
+        let area = panes.bounds("pane-area", cx);
+        assert_eq!(
+            area.origin.x,
+            px(SIDEBAR_WIDTH),
+            "the sidebar is outside it"
+        );
+        let shown = |panes: &Panes, ids: &[u64], cx: &mut TestAppContext| {
+            let shares = shares(cx);
+            assert_eq!(shares.len(), ids.len(), "{shares:?}");
+            for id in ids {
+                let terminal = terminal_in(panes.bounds(format!("pane-{id}").leak(), cx));
+                assert!(
+                    shares.contains(&(terminal, area)),
+                    "pane {id}'s terminal {terminal:?} is not painted over {area:?}: {shares:?}"
+                );
+            }
+        };
+        shown(&panes, &[A, B, C], cx);
+
+        let zoomed = changed(&tree, |w| {
+            w.zoomed_pane = Some(PaneId(B));
+            w.focused_pane = PaneId(B);
+        });
+        panes.tree(&zoomed, cx);
+        panes.draw(cx);
+        shown(&panes, &[B], cx);
+
+        let closed = changed(&tree, |w| {
+            w.root = split(Axis::Right, 0.3, leaf(A), leaf(B));
+            w.panes.retain(|pane| pane.id != PaneId(C));
+        });
+        panes.tree(&closed, cx);
+        panes.draw(cx);
+        shown(&panes, &[A, B], cx);
+
+        panes.tree(&tree, cx);
+        panes.draw(cx);
+        shown(&panes, &[A, B, C], cx);
+        assert_eq!(background(cx).1, 1, "the pane area never changed size");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_5_a_decode_runs_once_per_size_one_at_a_time_ending_on_the_last(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = Folder::new("bg-c5");
+        let path = folder.0.join("thirds.png");
+        thirds(&path);
+        let panes = Panes::open_with("picture-sizes", &three_panes(), VIM, with_picture(path), cx);
+        for _ in 0..3 {
+            panes.draw(cx);
+        }
+        assert_eq!(background(cx).1, 1);
+
+        let first = background(cx).0.unwrap();
+        cx.simulate_window_resize(panes.window, size(px(900.), px(500.)));
+        panes.draw(cx);
+        let (picture, decodes) = background(cx);
+        let picture = picture.unwrap();
+        assert_eq!(decodes, 2);
+        assert_eq!(picture.size(0), area_size(&panes, cx));
+        assert!(in_atlas(panes.window, &picture, cx));
+        assert!(
+            !in_atlas(panes.window, &first, cx),
+            "the old picture left the atlas"
+        );
+
+        for width in [1000., 1100., 700.] {
+            cx.simulate_window_resize(panes.window, size(px(width), px(400.)));
+            draw(panes.window, cx);
+        }
+        cx.run_until_parked();
+        let (picture, decodes) = background(cx);
+        assert_eq!(decodes, 4);
+        assert_eq!(picture.unwrap().size(0), area_size(&panes, cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_pane_area_with_no_width_asks_no_decode_and_a_new_scale_asks_one(cx: &mut TestAppContext) {
+        let folder = Folder::new("bg-scale");
+        let path = folder.0.join("thirds.png");
+        thirds(&path);
+        let panes = Panes::open_with("picture-scale", &three_panes(), VIM, with_picture(path), cx);
+        cx.simulate_window_resize(panes.window, size(px(SIDEBAR_WIDTH), px(400.)));
+        panes.draw(cx);
+        assert_eq!(panes.bounds("pane-area", cx).size.width, px(0.));
+        assert_eq!(background(cx).1, 1);
+
+        cx.simulate_window_resize(panes.window, size(px(1200.), px(600.)));
+        panes.draw(cx);
+        assert_eq!(background(cx).1, 1, "the picture still fits");
+        cx.update_window(panes.window, |_, window, _| window.set_scale_factor(1.))
+            .unwrap();
+        panes.draw(cx);
+        let (picture, decodes) = background(cx);
+        assert_eq!(decodes, 2);
+        assert_eq!(picture.unwrap().size(0), area_size(&panes, cx));
+    }
+
+    #[gpui_kit::test]
+    fn criterion_6_a_picture_that_cannot_be_read_is_tried_once_and_the_background_painted(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = Folder::new("bg-c6");
+        let config = with_picture(folder.0.join("missing.png"));
+        let panes = Panes::open_with("picture-missing", &three_panes(), VIM, config, cx);
+        cx.simulate_window_resize(panes.window, size(px(900.), px(500.)));
+        panes.draw(cx);
+        let (picture, decodes) = background(cx);
+        assert!(picture.is_none());
+        assert_eq!(decodes, 1);
+
+        let terminal = terminal_in(panes.bounds("pane-10", cx));
+        let (quads, scale) = quads(panes.window, cx);
+        let background: Background = hsla(Config::default().theme.background).into();
+        assert!(
+            quads
+                .iter()
+                .any(|quad| quad.bounds == terminal.scale(scale) && quad.background == background),
+            "no quad of the theme's background covers {terminal:?}"
+        );
     }
 }

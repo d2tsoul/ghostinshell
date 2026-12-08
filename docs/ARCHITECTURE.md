@@ -310,6 +310,7 @@ Later, outside these milestones: Linux; notification rings and the unread list; 
 | `sysinfo` 0.40 | CPU and memory of processes for the task manager | MIT | https://crates.io/crates/sysinfo |
 | `similar` 3.2 | Diff of two texts | Apache-2.0 | https://crates.io/crates/similar |
 | `toml` 1.2 | Reads the config file | MIT or Apache-2.0 | https://crates.io/crates/toml |
+| `image` 0.25 | Decodes the background image, JPEG and PNG, at the size it is shown | MIT or Apache-2.0 | https://crates.io/crates/image |
 | `notify` 9 | Watches the config, open folders and open files | CC0-1.0 | https://crates.io/crates/notify |
 | `tree-sitter` 0.27 | Syntax colours in the editor and the diff | MIT | https://crates.io/crates/tree-sitter |
 
