@@ -91,7 +91,12 @@ impl Gisd {
     }
 
     fn connect(&self) -> Conn {
-        Conn::connect(&self.dir.socket())
+        Conn::connect(&self.dir.socket(), true)
+    }
+
+    /// A client that reads nothing until `resume`.
+    fn connect_paused(&self) -> Conn {
+        Conn::connect(&self.dir.socket(), false)
     }
 
     /// Runs `action` on `conn` and notes the shell of any tab it opened.
@@ -175,12 +180,13 @@ fn pid_of(tree: &Tree, tab: u64) -> u32 {
 struct Conn {
     stream: UnixStream,
     incoming: Receiver<Incoming<DaemonMessage>>,
+    gate: Option<Sender<()>>,
     reader: Option<JoinHandle<()>>,
     next_id: u64,
 }
 
 impl Conn {
-    fn connect(socket: &std::path::Path) -> Conn {
+    fn connect(socket: &std::path::Path, reading: bool) -> Conn {
         let stream = UnixStream::connect(socket).unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let hello = ClientMessage::Hello {
@@ -194,18 +200,33 @@ impl Conn {
             "{answer:?}"
         );
         let (sender, incoming) = mpsc::channel();
+        let (gate, opened) = mpsc::channel();
         let reader = thread::spawn(move || {
+            if opened.recv().is_err() {
+                return;
+            }
             while let Ok(Some(next)) = read_incoming(&mut reader) {
                 if sender.send(next).is_err() {
                     return;
                 }
             }
         });
-        Conn {
+        let mut conn = Conn {
             stream,
             incoming,
+            gate: Some(gate),
             reader: Some(reader),
             next_id: 1,
+        };
+        if reading {
+            conn.resume();
+        }
+        conn
+    }
+
+    fn resume(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            gate.send(()).unwrap();
         }
     }
 
@@ -285,6 +306,7 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        drop(self.gate.take());
         let _ = self.stream.shutdown(Shutdown::Both);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -384,10 +406,14 @@ fn input_to_a_tab_that_reads_none_stalls_nothing_else() {
             rows: 24,
         });
     }
-    conn.type_in(stuck, "stty raw -echo; echo raw-$((1+1)); sleep 30\r");
+    conn.type_in(
+        stuck,
+        "stty raw -echo; echo raw-$((1+1)); sleep 2; printf '\\033[6n'; echo after-$((2+3)); sleep 30\r",
+    );
     conn.output_until(stuck, "raw-2");
 
     let started = Instant::now();
+    let within = Duration::from_secs(3);
     conn.type_in(stuck, &"x".repeat(4096));
     conn.send(ClientMessage::Resize {
         tab: other,
@@ -395,31 +421,82 @@ fn input_to_a_tab_that_reads_none_stalls_nothing_else() {
         rows: 30,
     });
     conn.type_in(other, "stty size\r");
-    let id = 99;
-    conn.send(ClientMessage::GetTree { id });
     let mut another = gisd.connect();
-    let new = another.ask(|id| ClientMessage::Request {
-        id,
-        action: "tab.new-terminal".into(),
-        args: serde_json::Map::new(),
-    });
-    let tree = gisd.tree(&mut another);
-    assert!(matches!(new, Outcome::Ok(_)), "{new:?}");
+    gisd.request(&mut another, "tab.new-terminal", json!({}));
+    let answered = started.elapsed();
+    assert!(answered < within, "tab.new-terminal took {answered:?}");
 
-    let within = Duration::from_secs(2);
-    let (mut size, mut answered) = (Vec::new(), false);
-    while !(answered && String::from_utf8_lossy(&size).contains("30 100")) {
+    let (mut size, mut after) = (Vec::new(), Vec::new());
+    while !(String::from_utf8_lossy(&size).contains("30 100")
+        && String::from_utf8_lossy(&after).contains("after-5"))
+    {
         let left = within.saturating_sub(started.elapsed());
-        match conn.next(left, "30 100 and the tree") {
+        match conn.next(left, "30 100 and after-5 within 3 s") {
             Incoming::Frame(frame) if frame.tab == other => size.extend(frame.bytes),
-            Incoming::Message(DaemonMessage::Result { id: got, .. }) if got == id => {
-                answered = true;
-            }
+            Incoming::Frame(frame) if frame.tab == stuck => after.extend(frame.bytes),
             _ => {}
         }
     }
-    assert!(started.elapsed() < within, "took {:?}", started.elapsed());
-    assert_eq!(tab_pids(&tree).len(), 3, "{tree:?}");
+}
+
+#[test]
+fn closing_a_tab_ends_its_shell_while_a_client_reads_nothing() {
+    let mut gisd = Gisd::start("close-unread");
+    let mut closer = gisd.connect();
+    let tab = gisd.new_tab(&mut closer);
+    let pid = pid_of(&gisd.tree(&mut closer), tab);
+    let mut stalled = gisd.connect_paused();
+    for conn in [&stalled, &closer] {
+        conn.send(ClientMessage::Attach {
+            tab,
+            cols: 80,
+            rows: 24,
+        });
+    }
+    stalled.type_in(tab, "seq 1 200000; echo seq-$((1+1))-done\r");
+    let deadline = Instant::now() + WAIT;
+    let mut tail = Vec::new();
+    while !String::from_utf8_lossy(&tail).contains("seq-2-done") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Incoming::Frame(frame) = closer.next(left, "seq-2-done")
+            && frame.tab == tab
+        {
+            tail.drain(..tail.len().saturating_sub(16));
+            tail.extend(frame.bytes);
+        }
+    }
+    closer.send(ClientMessage::Detach { tab });
+    stalled.send(ClientMessage::Rows {
+        id: 1,
+        tab,
+        from: 0,
+        count: 100_000,
+    });
+    // Time for gisd to take the request and block writing its answer.
+    thread::sleep(Duration::from_millis(300));
+
+    let closing = Instant::now();
+    gisd.request(&mut closer, "tab.close", json!({"tab": tab}));
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        assert!(
+            closing.elapsed() < Duration::from_secs(2),
+            "shell {pid} runs 2 s after tab.close while a client reads nothing"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    gisd.reaped(pid);
+
+    stalled.resume();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Incoming::Message(DaemonMessage::Exited { tab: got, .. }) =
+            stalled.next(left, "exited once the client reads again")
+            && got == tab
+        {
+            break;
+        }
+    }
 }
 
 #[test]
