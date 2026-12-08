@@ -2255,7 +2255,9 @@ name = "gis"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "gis-core",
  "gis-proto",
+ "serde_json",
 ]
 
 [[package]]
