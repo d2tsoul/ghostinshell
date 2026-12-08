@@ -301,12 +301,13 @@ impl Soak {
 
     /// The least of `READINGS` readings 1 s apart of the app's footprint
     /// less its `IOSurface` bytes, plus the least of `gisd`'s footprint.
-    fn floor(&self, what: &str, app: u32, gisd: u32) -> f64 {
+    fn floor(&self, what: &str, app: u32, gisd: u32) -> (f64, f64) {
         let label = what.replace(' ', "_");
         let what = format!("{READINGS} readings {what}");
         let deadline = Instant::now() + FLOOR;
         let start = Instant::now();
         let (mut app_least, mut gisd_least) = (f64::INFINITY, f64::INFINITY);
+        let mut outside_malloc_least = f64::INFINITY;
         let mut surfaces_mb = 0.0;
         let mut first_app = String::new();
         let mut last_app = String::new();
@@ -322,6 +323,11 @@ impl Soak {
                 panic!("{FOOTPRINT} printed no IOSurface row for the app {app}:\n{app_footprint}")
             });
             app_least = app_least.min(mb(phys_footprint(&app_footprint, app)) - mb(surfaces));
+            outside_malloc_least = outside_malloc_least.min(
+                mb(phys_footprint(&app_footprint, app))
+                    - mb(surfaces)
+                    - mb(malloc_dirty(&app_footprint)),
+            );
             let gisd_footprint = footprint(gisd);
             gisd_least = gisd_least.min(mb(phys_footprint(&gisd_footprint, gisd)));
             surfaces_mb = mb(surfaces);
@@ -340,15 +346,25 @@ impl Soak {
         eprintln!("INV FULL {label} app first reading:\n{first_app}");
         eprintln!("INV FULL {label} app last reading:\n{last_app}");
         eprintln!("INV FULL {label} gisd last reading:\n{last_gisd}");
-        eprintln!(
-            "INV VMMAP {label}:\n{}",
-            run("/usr/bin/vmmap", &["-summary", &app.to_string()])
-        );
+        let vmmap = run("/usr/bin/vmmap", &["-summary", &app.to_string()]);
+        eprintln!("INV VMMAP {label}:\n{vmmap}");
+        let allocated = malloc_allocated(&vmmap).unwrap_or_else(|| {
+            panic!("vmmap printed no MALLOC ZONE TOTAL for the app {app}:\n{vmmap}")
+        });
         eprintln!(
             "soak: {what}: app {app_least:.2} MB less IOSurface ({surfaces_mb:.2} MB last), \
              gisd {gisd_least:.2} MB"
         );
-        app_least + gisd_least
+        eprintln!(
+            "INV MEASURE {label}: old {:.2} | app outside malloc {outside_malloc_least:.2} + \
+             malloc allocated {allocated:.2} + gisd {gisd_least:.2} = {:.2}",
+            app_least + gisd_least,
+            outside_malloc_least + allocated + gisd_least
+        );
+        (
+            app_least + gisd_least,
+            outside_malloc_least + allocated + gisd_least,
+        )
     }
 
     /// `print`, logging the app's categories every 5 s while it waits.
@@ -590,6 +606,32 @@ fn run(program: &str, args: &[&str]) -> String {
     }
 }
 
+/// The dirty bytes of every category whose name has `malloc` in it.
+fn malloc_dirty(footprint: &str) -> u64 {
+    rows(footprint)
+        .into_iter()
+        .filter(|(category, ..)| category.to_lowercase().contains("malloc"))
+        .map(|(_, dirty, ..)| dirty)
+        .sum()
+}
+
+/// BYTES ALLOCATED of the TOTAL row of `vmmap -summary`'s MALLOC ZONE table, in MB.
+fn malloc_allocated(vmmap: &str) -> Option<f64> {
+    let table = &vmmap[vmmap.find("MALLOC ZONE")?..];
+    let total = table
+        .lines()
+        .find(|line| line.trim_start().starts_with("TOTAL"))?;
+    let words: Vec<&str> = total.split_whitespace().collect();
+    let value = words.get(6)?;
+    let (number, unit) = match value.char_indices().last()? {
+        (at, 'K') => (&value[..at], 1.0 / 1024.0),
+        (at, 'M') => (&value[..at], 1.0),
+        (at, 'G') => (&value[..at], 1024.0),
+        _ => (&value[..], 1.0 / 1048576.0),
+    };
+    Some(number.parse::<f64>().ok()? * unit)
+}
+
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1024.0 / 1024.0
 }
@@ -707,41 +749,32 @@ fn soak() {
         );
         let now = soak.floor(&format!("F{round} after 2 GiB round {round}"), app, gisd);
         eprintln!(
-            "INV DELTA round {round}: {:+.2} MB since the previous floor, {:+.2} since F0",
-            now - previous,
-            now - filled
+            "INV DELTA round {round}: old {:+.2}, new {:+.2} MB since the previous floor",
+            now.0 - previous.0,
+            now.1 - previous.1
         );
         previous = now;
     }
-    if std::env::var_os("CI").is_some() {
-        eprintln!(
-            "INV PRESSURE {}",
-            run(
-                "/usr/bin/sudo",
-                &[
-                    "-n",
-                    "/usr/bin/memory_pressure",
-                    "-S",
-                    "-l",
-                    "critical",
-                    "-s",
-                    "10"
-                ]
-            )
-        );
-        let now = soak.floor("FP after simulated critical pressure", app, gisd);
-        eprintln!(
-            "INV DELTA pressure: {:+.2} MB since the previous floor",
-            now - previous
-        );
-    }
-    eprintln!("INV END {}", run("/usr/bin/vm_stat", &[]));
+
+    let gis = bundle.join("gis");
+    let before = soak.tabs_and_shells(&gis, gisd);
+    soak.open_and_close(&mut client, WARM_UP_TABS, WARM_UP);
+    let warm = soak.floor("W after the warm-up tabs", app, gisd);
+    soak.open_and_close(&mut client, MANY_TABS, TABS);
+    let tabs = soak.floor("T after 1,000 tabs", app, gisd);
+    eprintln!(
+        "INV DELTA tabs-1000: old {:+.2}, new {:+.2} MB",
+        tabs.0 - warm.0,
+        tabs.1 - warm.1
+    );
+    let after = soak.tabs_and_shells(&gis, gisd);
     for ((name, budget), measure) in BUDGETS
         .into_iter()
         .zip([app_idle, gisd_idle, terminal_full])
     {
         println!("{name} {measure:.1} MB budget {budget} MB");
     }
+    assert_eq!(after, before);
 }
 
 const ROUNDS: usize = 3;
