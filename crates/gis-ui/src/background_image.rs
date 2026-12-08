@@ -28,6 +28,12 @@ const MAX_ALLOC: u64 = MAX_PIXELS * 4;
 /// memory before its header.
 const MAX_FILE: u64 = MAX_ALLOC;
 
+/// The most decodes a test may start, five times the 4 of criterion 5. A
+/// decode that asks the next one never lets `run_until_parked` return, so
+/// past this the test fails at once rather than hanging.
+#[cfg(test)]
+const TEST_DECODES: usize = 20;
+
 /// The picture `path` names, cropped at its centre to the shape of `size`,
 /// scaled to `size` and laid over `under` at `opacity`, as one opaque BGRA
 /// frame. The error starts with the path and says why.
@@ -260,6 +266,12 @@ impl BackgroundImage {
     fn start(&mut self, size: Size<DevicePixels>, window: AnyWindowHandle, cx: &mut App) {
         self.decode = Decode::Running { size, then: None };
         self.decodes += 1;
+        #[cfg(test)]
+        assert!(
+            self.decodes <= TEST_DECODES,
+            "{} decodes started, the last at {size:?}: each decode that ends asks the next",
+            self.decodes
+        );
         let (path, opacity, under) = (Arc::clone(&self.path), self.opacity, self.under);
         let decoding = cx
             .background_executor()
