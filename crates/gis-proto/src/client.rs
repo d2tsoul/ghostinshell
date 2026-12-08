@@ -160,6 +160,14 @@ impl Client {
         }
     }
 
+    /// Makes `send` and `send_frame` fail with `WouldBlock` once a write has
+    /// waited `timeout` for a daemon that reads nothing; none waits for ever.
+    /// It holds for every clone of this connection. A write that failed may
+    /// have sent part of a message, so the connection is no use after it.
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_write_timeout(timeout)
+    }
+
     /// Writes one message and reads nothing.
     pub fn send(&self, message: &ClientMessage) -> io::Result<()> {
         write_message(&mut &self.stream, message)
@@ -390,6 +398,49 @@ mod tests {
         });
         let err = client.get_tree().unwrap_err();
         assert!(err.to_string().contains("closed"), "{err}");
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn writes_to_a_daemon_that_reads_nothing_fail_after_the_write_timeout() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (client, daemon) = with_daemon("full", move |_, _| {
+            rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        });
+        let timeout = Duration::from_millis(300);
+        client.set_write_timeout(Some(timeout)).unwrap();
+        let key = Frame {
+            tab: 3,
+            bytes: vec![b'a'],
+        };
+        let started = Instant::now();
+        let mut sent = 0;
+        let err = loop {
+            match client.send_frame(&key) {
+                Ok(()) => sent += 1,
+                Err(err) => break err,
+            }
+            assert!(sent < 1_000_000, "a socket buffer that never fills");
+        };
+        let waited = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        assert!(sent > 0, "no frame went out");
+        assert!(
+            waited >= timeout && waited < Duration::from_secs(5),
+            "the write failed after {waited:?}"
+        );
+
+        let started = Instant::now();
+        let err = client.send(&ClientMessage::Subscribe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+        assert!(started.elapsed() >= timeout);
+
+        client.shutdown().unwrap();
+        let started = Instant::now();
+        let err = client.send_frame(&key).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        assert!(started.elapsed() < timeout, "a write after shutdown waited");
+        tx.send(()).unwrap();
         daemon.join().unwrap();
     }
 

@@ -2,10 +2,10 @@ use std::mem;
 
 use gis_config::Rgb;
 use gpui_kit::{
-    App, Bounds, Element, ElementId, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine, SharedString, Size,
-    StrikethroughStyle, Style, TextAlign, TextRun, TextSystem, UnderlineStyle, Window, fill, point,
-    px, relative, size,
+    App, Bounds, Element, ElementId, ElementInputHandler, Entity, Font, FontStyle, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, Rgba, ShapedLine,
+    SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, TextSystem, UnderlineStyle,
+    Window, fill, point, px, relative, size,
 };
 
 use crate::terminal_grid::GridCell;
@@ -13,8 +13,9 @@ use crate::terminal_view::TerminalView;
 
 /// Paints a `TerminalView`'s grid into all the space it is given, with
 /// GPUI's text system and glyph atlas: the theme's background, cell
-/// backgrounds, the cursor, then the text. It tells the view how many cells
-/// fit before it reads the grid.
+/// backgrounds, the cursor, the text, then the input method's marked text
+/// at the cursor, underlined. It tells the view how many cells fit before
+/// it reads the grid, and registers the view as the window's input handler.
 pub struct TerminalElement {
     view: Entity<TerminalView>,
 }
@@ -27,6 +28,9 @@ pub struct PaintBuffers {
     cell_height: Pixels,
     quads: Vec<(Bounds<Pixels>, Hsla)>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
+    /// The marked text's background, painted over the grid's text, and
+    /// the marked text on it.
+    marked: Option<(Bounds<Pixels>, ShapedLine)>,
 }
 
 impl TerminalElement {
@@ -153,6 +157,29 @@ impl Element for TerminalElement {
                 }
             }
         }
+        buffers.marked = (!view.marked().is_empty()).then(|| {
+            let (col, row) = view.cursor();
+            let origin =
+                bounds.origin + point(cell.width * f32::from(col), cell.height * f32::from(row));
+            let color = hsla(theme.foreground);
+            let run = TextRun {
+                len: view.marked().len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(color),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            let line =
+                window
+                    .text_system()
+                    .shape_line(view.marked().clone(), font_size, &[run], None);
+            (Bounds::new(origin, size(line.width, cell.height)), line)
+        });
         buffers
     }
 
@@ -166,6 +193,13 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(focus) = self.view.read(cx).focus_handle() {
+            window.handle_input(
+                focus,
+                ElementInputHandler::new(bounds, self.view.clone()),
+                cx,
+            );
+        }
         window.paint_quad(fill(bounds, buffers.background));
         for (quad, colour) in &buffers.quads {
             window.paint_quad(fill(*quad, *colour));
@@ -174,6 +208,17 @@ impl Element for TerminalElement {
             // A glyph that cannot be drawn is left out; the rest of the line still is.
             let _ = line.paint(
                 *origin,
+                buffers.cell_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some((under, line)) = &buffers.marked {
+            window.paint_quad(fill(*under, buffers.background));
+            let _ = line.paint(
+                under.origin,
                 buffers.cell_height,
                 TextAlign::Left,
                 None,

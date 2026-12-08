@@ -1,8 +1,10 @@
+mod key;
 mod process_cwd;
 mod pty;
 mod session;
 mod terminal;
 
+pub use key::{KeyEncoder, KeyPress};
 pub use pty::Pty;
 pub use session::{Session, SessionEvent};
 pub use terminal::Terminal;
