@@ -206,25 +206,33 @@ impl Daemon {
         }
     }
 
-    /// Takes tabs out of the tree with `close`, and their sessions out of
-    /// the state under the same lock, as a tab's drain thread relies on.
-    /// The sessions end after the lock is released, whoever else still
-    /// holds them: a closing shell has a grace period, and only this
-    /// request waits for it.
     fn close(
         &self,
         close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
     ) -> Result<Value, String> {
+        Daemon::close_tabs(&self.state, close).map_err(tree_error)?;
+        Ok(json!({}))
+    }
+
+    /// Takes tabs out of the tree with `close`, and their sessions out of
+    /// the state under the same lock, as a tab's drain thread relies on.
+    /// The sessions end after the lock is released, whoever else still
+    /// holds them: a closing shell has a grace period, and only the caller
+    /// waits for it. Then each tab the close focused is refreshed.
+    fn close_tabs(
+        state: &Mutex<State>,
+        close: impl FnOnce(&mut Tree) -> Result<Vec<TabId>, TreeError>,
+    ) -> Result<(), TreeError> {
         let (closed, moved) = {
-            let mut state = self.state();
+            let mut state = lock(state);
             let focus_before = focus(&state.tree);
-            let closed = state.close(close).map_err(tree_error)?;
+            let closed = state.close(close)?;
             Daemon::tree_changed(&mut state);
             (closed, focus_moved(&focus_before, &focus(&state.tree)))
         };
         end(closed);
-        self.refresh_each(moved);
-        Ok(json!({}))
+        Daemon::refresh_each(state, moved);
+        Ok(())
     }
 
     fn change(&self, action: &str, args: &Args) -> Result<Value, String> {
@@ -237,13 +245,13 @@ impl Daemon {
             Daemon::tree_changed(&mut state);
             focus_moved(&focus_before, &focus(&state.tree))
         };
-        self.refresh_each(moved);
+        Daemon::refresh_each(&self.state, moved);
         Ok(json!({}))
     }
 
-    fn refresh_each(&self, tabs: Vec<TabId>) {
+    fn refresh_each(state: &Mutex<State>, tabs: Vec<TabId>) {
         for tab in tabs {
-            Daemon::refresh(&self.state, tab);
+            Daemon::refresh(state, tab);
         }
     }
 
@@ -561,19 +569,8 @@ fn drain(tab: TabId, events: Receiver<SessionEvent>, state: Weak<Mutex<State>>) 
             let Some(state) = state.upgrade() else {
                 return;
             };
-            let closed = {
-                let mut state = lock(&state);
-                if !state.sessions.contains_key(&tab) {
-                    return;
-                }
-                let closed = state
-                    .close(|tree| tree.tab_close(Some(tab)))
-                    .expect("a tab with a session is in the tree");
-                Daemon::tree_changed(&mut state);
-                closed
-            };
-            drop(state);
-            end(closed);
+            // An error names the tab: it is closed already.
+            let _ = Daemon::close_tabs(&state, |tree| tree.tab_close(Some(tab)));
         })
         .map(drop)
 }
@@ -1580,9 +1577,9 @@ mod tests {
         assert!(count <= 3, "{count} trees for 100 titles");
     }
 
-    #[test]
-    fn refresh_criterion_6_the_workspace_follows_its_focused_tab() {
-        let (test, _dir, repo, mut trees, first) = in_repository();
+    /// Criterion 6's set-up: a second tab, focused, whose shell is in `/usr`.
+    fn second_tab_in_usr() -> (Test, TempDir, String, Trees, TabId, TabId) {
+        let (test, dir, repo, mut trees, first) = in_repository();
         let second = test.tab("tab.new-terminal");
         test.type_line(second, "cd /usr");
         trees.until(
@@ -1590,12 +1587,28 @@ mod tests {
             "the workspace is in /usr, no branch",
             |tree| workspace_shows(tree, "/usr", None),
         );
+        (test, dir, repo, trees, first, second)
+    }
 
+    #[test]
+    fn refresh_criterion_6_the_workspace_follows_its_focused_tab() {
+        let (test, _dir, repo, mut trees, first, _second) = second_tab_in_usr();
         test.ok("tab.select", json!({"tab": first.0}));
         trees.until(
             Duration::from_secs(2),
             "the workspace is back on gis-test",
             |tree| workspace_shows(tree, &repo, Some("gis-test")),
+        );
+    }
+
+    #[test]
+    fn a_focused_shell_that_exits_hands_the_workspace_to_the_tab_now_focused() {
+        let (test, _dir, repo, mut trees, _first, second) = second_tab_in_usr();
+        test.type_line(second, "exit");
+        trees.until(
+            Duration::from_secs(2),
+            "the second tab is gone and the workspace is back on gis-test",
+            |tree| title(tree, second).is_none() && workspace_shows(tree, &repo, Some("gis-test")),
         );
     }
 
