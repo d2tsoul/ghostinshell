@@ -16,8 +16,9 @@ use gis_proto::{
 use serde_json::{Value, json};
 
 /// How long one test may talk to its `gisd` before the watchdog kills it,
-/// which ends every read still waiting.
-const DEADLINE: Duration = Duration::from_secs(60);
+/// which ends every read still waiting. Past the lagging-client test's
+/// `LAGGING_WITHIN`, so that limit is the one that fires.
+const DEADLINE: Duration = Duration::from_secs(150);
 
 /// How long a test waits for one thing a shell does.
 const WAIT: Duration = Duration::from_secs(10);
@@ -175,6 +176,23 @@ fn pid_of(tree: &Tree, tab: u64) -> u32 {
         .unwrap_or_else(|| panic!("no tab {tab} in {tree:?}"))
 }
 
+/// A new connection past `hello`, and a reader of what `gisd` sends on it.
+fn hello(socket: &std::path::Path) -> (UnixStream, BufReader<UnixStream>) {
+    let stream = UnixStream::connect(socket).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let hello = ClientMessage::Hello {
+        protocol: PROTOCOL_VERSION,
+        client: "test".into(),
+    };
+    write_message(&mut &stream, &hello).unwrap();
+    let answer = read_incoming::<DaemonMessage>(&mut reader).unwrap();
+    assert!(
+        matches!(answer, Some(Incoming::Message(DaemonMessage::Hello { .. }))),
+        "{answer:?}"
+    );
+    (stream, reader)
+}
+
 /// A connection past `hello`. A thread of its own reads every message and
 /// frame into a channel, so each wait has a deadline.
 struct Conn {
@@ -187,18 +205,7 @@ struct Conn {
 
 impl Conn {
     fn connect(socket: &std::path::Path, reading: bool) -> Conn {
-        let stream = UnixStream::connect(socket).unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let hello = ClientMessage::Hello {
-            protocol: PROTOCOL_VERSION,
-            client: "test".into(),
-        };
-        write_message(&mut &stream, &hello).unwrap();
-        let answer = read_incoming::<DaemonMessage>(&mut reader).unwrap();
-        assert!(
-            matches!(answer, Some(Incoming::Message(DaemonMessage::Hello { .. }))),
-            "{answer:?}"
-        );
+        let (stream, mut reader) = hello(socket);
         let (sender, incoming) = mpsc::channel();
         let (gate, opened) = mpsc::channel();
         let reader = thread::spawn(move || {
@@ -835,6 +842,25 @@ fn exit_and_unknown_tabs_are_reported_as_exited() {
     );
 }
 
+/// Numbered lines, one write each, unpaused; `ESC[3J` every 500 lines keeps
+/// each `rows` answer small. It ends on the first failed print, when the tab
+/// closes.
+const NUMBERED_LINES: &str =
+    "perl -e '$|=1; for($i=1;;$i++){print \"$i\\n\" or exit; print \"\\e[3J\" if $i%500==0}'\r";
+
+/// The most frames a client dropped for lagging reads before its new
+/// `screen`: the 64 chunks queued before the drop, and the one the forward
+/// thread holds.
+const LAG_FRAMES: usize = 65;
+
+/// The number on `mirror`'s top row.
+fn top(mirror: &Mirror) -> Option<u64> {
+    mirror
+        .rows()
+        .first()
+        .and_then(|row| row.parse::<u64>().ok())
+}
+
 /// Criterion 8. While a shell prints numbered lines as fast as it can, each
 /// `rows` answer comes after exactly the output its rows were read with:
 /// its last row is the line just above the top row of a mirror fed every
@@ -850,25 +876,15 @@ fn a_rows_answer_comes_in_order_with_the_output() {
         cols: 80,
         rows: 24,
     });
-    // One write a line, unpaused; `ESC[3J` every 500 lines keeps each
-    // answer small. It ends on the first failed print, when the tab closes.
-    conn.type_in(
-        tab,
-        "perl -e '$|=1; for($i=1;;$i++){print \"$i\\n\" or exit; print \"\\e[3J\" if $i%500==0}'\r",
-    );
-    let top = |mirror: &Mirror| {
-        mirror
-            .rows()
-            .first()
-            .and_then(|row| row.parse::<u64>().ok())
-    };
+    conn.type_in(tab, NUMBERED_LINES);
     let started = Instant::now();
     let within = Duration::from_secs(30);
     let (mut checked, mut asked, mut wrong) = (0, None, Vec::new());
     // Answers out of order, each with the output frames since it. One can
     // only be an answer written at once to a client dropped for lagging:
     // `gisd` sends it a `screen` once the at most 64 chunks queued before
-    // the drop are written, and the app goes live on that screen.
+    // the drop, and the one the forward thread holds, are written, and the
+    // app goes live on that screen.
     let (mut lagged, mut excused) = (Vec::<(i64, usize)>::new(), 0);
     while checked < 3000 || !lagged.is_empty() {
         assert!(started.elapsed() < within, "{checked} answers in 30 s");
@@ -894,7 +910,9 @@ fn a_rows_answer_comes_in_order_with_the_output() {
                     for (_, frames) in &mut lagged {
                         *frames += 1;
                     }
-                    let (late, waiting) = lagged.into_iter().partition(|&(_, frames)| frames > 64);
+                    let (late, waiting) = lagged
+                        .into_iter()
+                        .partition(|&(_, frames)| frames > LAG_FRAMES);
                     lagged = waiting;
                     wrong.extend(late.into_iter().map(|(off, _): (i64, usize)| off));
                 }
@@ -929,6 +947,111 @@ fn a_rows_answer_comes_in_order_with_the_output() {
     assert!(
         wrong.is_empty(),
         "{} of {checked} answers out of order with the output, by rows {wrong:?}",
+        wrong.len()
+    );
+}
+
+/// A client that stops reading until `gisd` drops it for lagging, asks for
+/// rows, then reads again, round after round. No answer it gets is older
+/// than the output before it, which a `screen` before the answer would leave
+/// on view; one newer is followed by the lag's `screen` within `LAG_FRAMES`
+/// frames.
+#[test]
+fn a_rows_answer_to_a_client_dropped_for_lagging_is_never_older_than_its_screen() {
+    const ROUNDS: u64 = 250;
+    /// Over five times the rounds' time on GitHub's runner, 16.5 to 18.7 s;
+    /// here they take 3.6 s idle or under one `yes` loop per core, 3.5 s of
+    /// it their own sleeps.
+    const LAGGING_WITHIN: Duration = Duration::from_secs(120);
+    let mut gisd = Gisd::start("lagging");
+    let mut conn = gisd.connect();
+    let tab = gisd.new_tab(&mut conn);
+    let (stream, mut reader) = hello(&gisd.dir.socket());
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut next = || {
+        read_incoming::<DaemonMessage>(&mut reader)
+            .unwrap()
+            .expect("gisd hung up")
+    };
+    let attach = ClientMessage::Attach {
+        tab,
+        cols: 80,
+        rows: 24,
+    };
+    write_message(&mut &stream, &attach).unwrap();
+    conn.type_in(tab, NUMBERED_LINES);
+    let mut mirror = Mirror::new(tab);
+    while !top(&mirror).is_some_and(|n| n > 1) {
+        mirror.take(&next());
+    }
+    let started = Instant::now();
+    let (mut lagged, mut newer, mut wrong) = (0, 0, Vec::new());
+    for id in 1..=ROUNDS {
+        assert!(
+            started.elapsed() < LAGGING_WITHIN,
+            "{id} rounds in {LAGGING_WITHIN:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+        let rows = ClientMessage::Rows {
+            id,
+            tab,
+            from: 0,
+            count: 1000,
+        };
+        write_message(&mut &stream, &rows).unwrap();
+        thread::sleep(Duration::from_millis(2));
+        let mut screened = false;
+        let count = loop {
+            let incoming = next();
+            match incoming {
+                Incoming::Message(DaemonMessage::Rows { id: got, count, .. }) => {
+                    assert_eq!(got, id);
+                    break count;
+                }
+                Incoming::Message(DaemonMessage::Screen { .. }) => screened = true,
+                _ => {}
+            }
+            mirror.take(&incoming);
+        };
+        let Incoming::Frame(frame) = next() else {
+            panic!("rows is not followed by a frame")
+        };
+        lagged += u64::from(screened);
+        let last = lines(&frame.bytes)
+            .iter()
+            .rev()
+            .find_map(|row| row.parse::<u64>().ok());
+        let (Some(last), Some(top), true) = (last, top(&mirror), count > 0) else {
+            continue;
+        };
+        let behind = top as i64 - (last as i64 + 1);
+        if behind > 0 {
+            wrong.push(behind);
+        } else if behind < 0 {
+            newer += 1;
+            let mut frames = 0;
+            loop {
+                let incoming = next();
+                mirror.take(&incoming);
+                match incoming {
+                    Incoming::Message(DaemonMessage::Screen { .. }) => break,
+                    Incoming::Frame(_) if frames == LAG_FRAMES => {
+                        wrong.push(behind);
+                        break;
+                    }
+                    Incoming::Frame(_) => frames += 1,
+                    Incoming::Message(_) => {}
+                }
+            }
+        }
+    }
+    eprintln!(
+        "lagging client: {ROUNDS} answers in {:?}, {lagged} after a screen of their round, {newer} newer than the output before them",
+        started.elapsed()
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} of {ROUNDS} answers older than the output before them, or newer and no screen within {LAG_FRAMES} frames, by rows {wrong:?}",
         wrong.len()
     );
 }
@@ -1041,14 +1164,18 @@ fn a_rows_answer_behind_a_client_that_reads_nothing_stalls_no_one() {
     gisd.reaped(pid);
 
     stalled.resume();
-    let (mut screens, mut mirror) = (0, Mirror::new(tab));
+    let (mut screens, mut frames, mut mirror) = (0, 0, Mirror::new(tab));
     loop {
         let next = stalled.next(WAIT, "the answer, then exited, once the client reads");
         mirror.take(&next);
         match next {
             Incoming::Message(DaemonMessage::Screen { .. }) => screens += 1,
+            Incoming::Frame(_) => frames += 1,
             Incoming::Message(DaemonMessage::Rows { id: 1, count, .. }) => {
-                assert_eq!(screens, 1, "screens before the answer");
+                assert_eq!(
+                    screens, 1,
+                    "screens before the answer, among {frames} frames: the 30,000 bytes came in over 64 chunks"
+                );
                 assert!(count > 0, "{count} rows");
                 let rows = mirror.rows();
                 assert!(
