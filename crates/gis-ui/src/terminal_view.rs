@@ -5,11 +5,14 @@ use std::time::Duration;
 use gis_config::Config;
 use gis_core::tree::TabId;
 use gis_proto::{ClientMessage, Frame};
-use gis_term::{KeyEncoder, KeyPress, Terminal};
+use gis_term::{
+    KeyEncoder, KeyPress, MouseAction, MouseButton, MouseEncoder, MouseEvent, Terminal,
+};
 use gpui_kit::{
-    App, Bounds, Context, EntityInputHandler, FocusHandle, Font, IntoElement, KeyDownEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, UTF16Selection, Window, div, font, point, prelude::*,
-    px,
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Font, IntoElement,
+    KeyDownEvent, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    Pixels, Point, Render, ScrollEvent, SharedString, Size, UTF16Selection, Window, div, font,
+    point, prelude::*, px,
 };
 
 use crate::root_view::{Asked, Link};
@@ -18,6 +21,11 @@ use crate::terminal_grid::{GridCursor, TerminalGrid};
 
 /// The most cells the view asks `gisd` for, each way. *First value.*
 pub const MAX_CELLS: u16 = 1000;
+
+/// The most bytes of text one paste sends; a larger clipboard sends
+/// nothing. `gisd` holds at most 4 MiB of typed input waiting for a shell,
+/// and drops what comes past that. *First value.*
+pub const PASTE_LIMIT: usize = 1 << 20;
 
 /// How long a write to `gisd` may wait on the UI thread before the view
 /// gives up on the connection. *First value.*
@@ -52,7 +60,10 @@ pub enum Feed<'a> {
 /// text the input method commits as one input frame, encoded in the
 /// mirror's modes. The wheel scrolls it back through the scrollback only
 /// `gisd` holds, fetched with `rows` as it moves; a key it sends returns it
-/// to the live screen. Dropped, it sends `detach` if it attached.
+/// to the live screen. While the program tracks the mouse, buttons, motion
+/// and the wheel go to it as reports instead, and with shift held a drag
+/// selects; otherwise a left drag on the live screen selects. Dropped, it
+/// sends `detach` if it attached.
 pub struct TerminalView {
     tab: TabId,
     link: Rc<Link>,
@@ -81,6 +92,22 @@ pub struct TerminalView {
     /// `gisd` answered that the tab holds no scrollback, and no output has
     /// come since: the wheel asks nothing.
     no_scrollback: bool,
+    mouse: MouseEncoder,
+    /// The element's top left corner in the window and the size of a cell,
+    /// from the last layout; none before it.
+    placed: Option<(Point<Pixels>, Size<Pixels>)>,
+    /// What the button pressed over the view does until it is released.
+    drag: Option<Drag>,
+}
+
+/// A drag that began in the view. It goes on wherever the pointer goes,
+/// until the button is released.
+#[derive(Clone, Copy)]
+enum Drag {
+    /// Selecting, from the cell the left button was pressed on.
+    Select { from: (u16, u16) },
+    /// Reporting to the program, with the button held.
+    Report(MouseButton),
 }
 
 /// Where the view is in its tab's scrollback.
@@ -149,6 +176,9 @@ impl TerminalView {
             wheel: px(0.),
             asked: None,
             no_scrollback: false,
+            mouse: MouseEncoder::new()?,
+            placed: None,
+            drag: None,
         })
     }
 
@@ -186,7 +216,10 @@ impl TerminalView {
                 }
                 self.mirror.write(bytes);
             }
-            Feed::Output(bytes) => self.mirror.write(bytes),
+            Feed::Output(bytes) => {
+                self.clear_selection();
+                self.mirror.write(bytes);
+            }
             Feed::Rows {
                 id,
                 from,
@@ -225,9 +258,228 @@ impl TerminalView {
         self.wheel += event.delta.pixel_delta(cell).y;
         let rows = (self.wheel / cell).trunc();
         self.wheel -= cell * rows;
-        if rows != 0. {
+        if rows != 0. && self.mirror.mouse_tracking() {
+            self.report_wheel(rows, event.position, event.modifiers, cx);
+        } else if rows != 0. {
             // `as` saturates, and a move that large is clamped all the same.
             self.scroll_rows(rows as i64, cx);
+        }
+    }
+
+    /// Sends one wheel report a row, up for a positive count, at most a
+    /// screen of them, together in one frame.
+    fn report_wheel(
+        &mut self,
+        rows: f32,
+        position: Point<Pixels>,
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.cells_at(position) else {
+            return;
+        };
+        let button = if rows > 0. {
+            MouseButton::Four
+        } else {
+            MouseButton::Five
+        };
+        let steps = (rows.abs() as u16).min(self.grid.rows().max(1));
+        self.input.bytes.clear();
+        for _ in 0..steps {
+            self.encode_mouse(MouseAction::Press, Some(button), at, mods);
+        }
+        if !self.input.bytes.is_empty() {
+            self.send_input(cx);
+        }
+    }
+
+    /// Where `position` in the window is, in cells from the view's top left
+    /// corner; none before the first layout.
+    fn cells_at(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+        let (origin, cell) = self.placed?;
+        Some((
+            (position.x - origin.x) / cell.width,
+            (position.y - origin.y) / cell.height,
+        ))
+    }
+
+    /// The cell under `at`, or the nearest one when outside the view.
+    fn cell_of(&self, (x, y): (f32, f32)) -> (u16, u16) {
+        let held = |at: f32, cells: u16| (at.max(0.) as u16).min(cells.saturating_sub(1));
+        (held(x, self.grid.cols()), held(y, self.grid.rows()))
+    }
+
+    /// Appends to the input frame what the mouse event reports.
+    fn encode_mouse(
+        &mut self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        at: (f32, f32),
+        mods: Modifiers,
+    ) {
+        let Some((_, cell)) = self.placed else {
+            return;
+        };
+        let whole = |pixels: Pixels| (f32::from(pixels).ceil() as u32).max(1);
+        let event = MouseEvent {
+            action,
+            button,
+            at,
+            shift: mods.shift,
+            alt: mods.alt,
+            ctrl: mods.control,
+        };
+        if let Err(err) = self.mouse.encode(
+            &self.mirror,
+            (whole(cell.width), whole(cell.height)),
+            &event,
+            &mut self.input.bytes,
+        ) {
+            eprintln!("ghostinshell: cannot encode {event:?}: {err}");
+        }
+    }
+
+    /// Sends one mouse report, if the event makes one.
+    fn report(
+        &mut self,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        at: (f32, f32),
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.bytes.clear();
+        self.encode_mouse(action, button, at, mods);
+        if !self.input.bytes.is_empty() {
+            self.send_input(cx);
+        }
+    }
+
+    /// A button pressed over the view. A left press clears the selection.
+    /// While the program tracks the mouse and shift is not held, the press
+    /// goes to it and so do the moves and the release of the drag it begins;
+    /// otherwise a left press on the live screen begins a selection.
+    pub(crate) fn mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(at) = self.cells_at(event.position) else {
+            return;
+        };
+        if event.button == gpui_kit::MouseButton::Left && self.clear_selection() {
+            cx.notify();
+        }
+        if self.mirror.mouse_tracking() && !event.modifiers.shift {
+            if let Some(button) = button_of(event.button) {
+                self.drag = Some(Drag::Report(button));
+                self.report(MouseAction::Press, Some(button), at, event.modifiers, cx);
+            }
+        } else if event.button == gpui_kit::MouseButton::Left {
+            self.drag = matches!(self.scroll, Scroll::Live).then(|| Drag::Select {
+                from: self.cell_of(at),
+            });
+        }
+    }
+
+    /// The pointer moved anywhere in the window. A drag that began in the
+    /// view selects up to the cell under it, or reports the move; with no
+    /// button held a move over the view, `hovered`, is reported to a
+    /// program that asked for every motion. A move with a button held that
+    /// the view did not see pressed belongs to another view.
+    pub(crate) fn mouse_moved(
+        &mut self,
+        event: &MouseMoveEvent,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = self.cells_at(event.position) else {
+            return;
+        };
+        if event.pressed_button.is_none() {
+            self.drag = None;
+        }
+        match self.drag {
+            Some(Drag::Select { from }) => {
+                let to = self.cell_of(at);
+                if matches!(self.scroll, Scroll::Live)
+                    && (to != from || self.mirror.has_selection())
+                {
+                    if let Err(err) = self.mirror.select(Some((from, to))) {
+                        eprintln!("ghostinshell: cannot select in tab {}: {err}", self.tab.0);
+                    }
+                    cx.notify();
+                }
+            }
+            Some(Drag::Report(button)) => {
+                self.report(MouseAction::Motion, Some(button), at, event.modifiers, cx);
+            }
+            None if hovered && event.pressed_button.is_none() => {
+                self.report(MouseAction::Motion, None, at, event.modifiers, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// A button released anywhere in the window ends the view's drag; a
+    /// drag reporting to the program reports the release, at the nearest
+    /// cell when outside the view.
+    pub(crate) fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(Drag::Report(_)) = self.drag.take()
+            && let (Some(at), Some(button)) =
+                (self.cells_at(event.position), button_of(event.button))
+        {
+            self.report(MouseAction::Release, Some(button), at, event.modifiers, cx);
+        }
+    }
+
+    /// Clears the selection; whether there was one.
+    fn clear_selection(&mut self) -> bool {
+        if !self.mirror.has_selection() {
+            return false;
+        }
+        if let Err(err) = self.mirror.select(None) {
+            eprintln!(
+                "ghostinshell: cannot clear the selection of tab {}: {err}",
+                self.tab.0
+            );
+        }
+        true
+    }
+
+    /// Puts the selected text on the clipboard; with nothing selected it
+    /// does nothing. The selection stays.
+    pub(crate) fn copy(&self, cx: &mut Context<Self>) {
+        match self.mirror.selection_text() {
+            Ok(text) if !text.is_empty() => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Ok(_) => {}
+            Err(err) => eprintln!("ghostinshell: cannot copy from tab {}: {err}", self.tab.0),
+        }
+    }
+
+    /// Sends the clipboard's text as one input frame, encoded as a paste in
+    /// the mirror's modes. An empty clipboard, one with no text, or text
+    /// over `PASTE_LIMIT` sends nothing.
+    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if text.len() > PASTE_LIMIT {
+            eprintln!(
+                "ghostinshell: the clipboard holds {} bytes, over the paste limit of {PASTE_LIMIT}; nothing was pasted",
+                text.len()
+            );
+            return;
+        }
+        match self.mirror.encode_paste(&mut text.into_bytes()) {
+            Ok(bytes) => {
+                let frame = Frame {
+                    tab: self.tab.0,
+                    bytes,
+                };
+                self.before_input(cx);
+                self.link.send_large_frame(&frame);
+            }
+            Err(err) => eprintln!("ghostinshell: cannot paste into tab {}: {err}", self.tab.0),
         }
     }
 
@@ -240,6 +492,7 @@ impl TerminalView {
         }
         match &mut self.scroll {
             Scroll::Live if rows > 0 && !self.no_scrollback => {
+                self.clear_selection();
                 self.scroll = Scroll::Back(Back {
                     history: None,
                     offset: rows.unsigned_abs(),
@@ -351,6 +604,22 @@ impl TerminalView {
         self.asked
     }
 
+    #[cfg(test)]
+    pub(crate) fn mirror(&self) -> &Terminal {
+        &self.mirror
+    }
+
+    /// The middle of cell `col`, `row` in the window, as last laid out.
+    #[cfg(test)]
+    pub(crate) fn cell_centre(&self, col: u16, row: u16) -> Point<Pixels> {
+        let (origin, cell) = self.placed.expect("a laid out view");
+        origin
+            + point(
+                cell.width * (f32::from(col) + 0.5),
+                cell.height * (f32::from(row) + 0.5),
+            )
+    }
+
     /// Takes `gisd`'s refusal of `rows` request `id`: the view goes live if
     /// it was the request in flight.
     pub(crate) fn rows_refused(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -399,14 +668,17 @@ impl TerminalView {
         &mut self.paint
     }
 
-    /// Called by the element once laid out: `cols` by `rows` cells fit.
-    /// The first size is sent as `attach`, a changed one as `resize`; no
-    /// room sends nothing. Then the grid reads the mirror.
-    pub(crate) fn fit(&mut self, cols: u16, rows: u16) {
+    /// Called by the element once laid out at `origin` in the window, with
+    /// cells of `cell`: `cols` by `rows` cells fit. The first size is sent
+    /// as `attach`, a changed one as `resize`, which clears the selection;
+    /// no room sends nothing. Then the grid reads the mirror.
+    pub(crate) fn fit(&mut self, origin: Point<Pixels>, cell: Size<Pixels>, cols: u16, rows: u16) {
+        self.placed = Some((origin, cell));
         if cols > 0 && rows > 0 {
             let size = (cols.min(MAX_CELLS), rows.min(MAX_CELLS));
             if self.sent != Some(size) {
                 self.go_live();
+                self.clear_selection();
                 self.no_scrollback = false;
                 let (cols, rows) = size;
                 let tab = self.tab.0;
@@ -481,17 +753,17 @@ impl TerminalView {
             return;
         }
         if !self.input.bytes.is_empty() {
-            self.send_input();
+            self.send_input(cx);
             cx.stop_propagation();
         }
     }
 
     /// Sends `text` as one input frame.
-    fn commit(&mut self, text: &str) {
+    fn commit(&mut self, text: &str, cx: &mut Context<Self>) {
         if !text.is_empty() {
             self.input.bytes.clear();
             self.input.bytes.extend_from_slice(text.as_bytes());
-            self.send_input();
+            self.send_input(cx);
         }
     }
 
@@ -499,10 +771,19 @@ impl TerminalView {
         self.link.send(&message);
     }
 
-    /// Sends the input frame and returns the view to live.
-    fn send_input(&mut self) {
-        self.go_live();
+    /// Sends the input frame, after `before_input`.
+    fn send_input(&mut self, cx: &mut Context<Self>) {
+        self.before_input(cx);
         self.link.send_frame(&self.input);
+    }
+
+    /// What any input does first: the view returns to live and the
+    /// selection is cleared.
+    fn before_input(&mut self, cx: &mut Context<Self>) {
+        self.go_live();
+        if self.clear_selection() {
+            cx.notify();
+        }
     }
 }
 
@@ -535,6 +816,17 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement::new(cx.entity()))
     }
+}
+
+/// The program's name for a GPUI button; none for one it has no code for.
+fn button_of(button: gpui_kit::MouseButton) -> Option<MouseButton> {
+    Some(match button {
+        gpui_kit::MouseButton::Left => MouseButton::Left,
+        gpui_kit::MouseButton::Right => MouseButton::Right,
+        gpui_kit::MouseButton::Middle => MouseButton::Middle,
+        gpui_kit::MouseButton::Navigate(NavigationDirection::Back) => MouseButton::Eight,
+        gpui_kit::MouseButton::Navigate(NavigationDirection::Forward) => MouseButton::Nine,
+    })
 }
 
 impl Fetched {
@@ -614,7 +906,7 @@ impl EntityInputHandler for TerminalView {
     /// The input method accepts what it composed: it is sent as committed.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let marked = std::mem::take(&mut self.marked);
-        self.commit(&marked);
+        self.commit(&marked, cx);
         cx.notify();
     }
 
@@ -627,7 +919,7 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked = SharedString::default();
-        self.commit(text);
+        self.commit(text, cx);
         cx.notify();
     }
 
@@ -695,17 +987,18 @@ pub(crate) mod tests {
     use gis_term::Terminal;
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Bounds, ElementInputHandler, EntityInputHandler, Pixels,
-        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle, font,
-        point, px, size,
+        AnyWindowHandle, AppContext, Bounds, ClipboardItem, ElementInputHandler,
+        EntityInputHandler, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, Size,
+        TestAppContext, VisualTestContext, WindowHandle, font, point, px, size,
     };
     use serde_json::json;
 
-    use super::{Back, Feed, Scroll, TerminalView, WRITE_TIMEOUT};
+    use super::{Back, Feed, PASTE_LIMIT, Scroll, TerminalView, WRITE_TIMEOUT};
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree, tree_on};
     use crate::reader::{WAITING_LIMIT, read_daemon};
     use crate::root_view::{Link, RootView};
     use crate::startup::open_app_window;
+    use crate::startup::tests::app_window;
     use crate::tab_bar::TAB_BAR_HEIGHT;
     use crate::terminal_element::cell_size;
 
@@ -1771,6 +2064,269 @@ pub(crate) mod tests {
             live && shown[22] == "n100"
         });
         let expected: [&[u8]; 1] = [b"a"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+    }
+
+    fn centre(
+        window: WindowHandle<RootView>,
+        col: u16,
+        row: u16,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        with_view(window, cx, |view| view.cell_centre(col, row))
+    }
+
+    fn selection(window: WindowHandle<RootView>, cx: &mut TestAppContext) -> Option<String> {
+        with_view(window, cx, |view| {
+            view.mirror
+                .has_selection()
+                .then(|| view.mirror.selection_text().unwrap())
+        })
+    }
+
+    fn mouse(window: WindowHandle<RootView>, cx: &mut TestAppContext) -> VisualTestContext {
+        VisualTestContext::from_window(window.into(), cx)
+    }
+
+    fn left_drag(
+        window: WindowHandle<RootView>,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        cx: &mut TestAppContext,
+    ) {
+        let mut mouse = mouse(window, cx);
+        mouse.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    }
+
+    /// A `RootView` on `daemon` showing `hello world`, its terminal given
+    /// `modes` as output after it.
+    fn hello(
+        daemon: &FakeDaemon,
+        modes: &[u8],
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<RootView>, Client) {
+        let (window, marker) = root_showing(daemon, b"hello world", cx);
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: [modes, b"\r\nready"].concat(),
+        });
+        run_until(window, cx, "ready on row 1", |cx| {
+            shown(window, cx)[1] == "ready"
+        });
+        (window, marker)
+    }
+
+    #[gpui_kit::test]
+    fn a_screen_a_resize_scrolling_back_and_a_left_press_clear_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (daemon, window, _) = scrolling_view("select-clear", cx);
+        let select = |cx: &mut TestAppContext| {
+            let (from, to) = (centre(window, 0, 22, cx), centre(window, 2, 22, cx));
+            left_drag(window, from, to, cx);
+            assert_eq!(selection(window, cx).as_deref(), Some("n10"));
+        };
+
+        select(cx);
+        let right = centre(window, 5, 5, cx);
+        mouse(window, cx).simulate_click(right, Modifiers::none());
+        assert_eq!(selection(window, cx), None, "a left press");
+
+        select(cx);
+        mouse(window, cx).simulate_mouse_down(right, MouseButton::Right, Modifiers::none());
+        mouse(window, cx).simulate_mouse_up(right, MouseButton::Right, Modifiers::none());
+        assert!(selection(window, cx).is_some(), "a right press leaves it");
+
+        scroll_to(window, 10., "n68", cx);
+        assert_eq!(selection(window, cx), None, "scrolling back");
+        let (from, to) = (centre(window, 0, 0, cx), centre(window, 2, 0, cx));
+        left_drag(window, from, to, cx);
+        assert_eq!(selection(window, cx), None, "a drag while scrolled back");
+        cx.simulate_keystrokes(window.into(), "a");
+        run_until(window, cx, "live", |cx| is_live(window, cx));
+
+        select(cx);
+        cx.simulate_window_resize(window.into(), pane_window_size(100, 30, cx));
+        draw(window, cx);
+        assert_eq!(selection(window, cx), None, "a resize");
+        cx.simulate_window_resize(window.into(), pane_window_size(80, 24, cx));
+        draw(window, cx);
+
+        daemon.send_screen(3, &hundred_lines().screen_bytes().unwrap());
+        run_until(window, cx, "n100 on row 22", |cx| {
+            shown(window, cx)[22] == "n100"
+        });
+        select(cx);
+        daemon.send_screen(3, b"fresh");
+        run_until(window, cx, "fresh", |cx| shown(window, cx)[0] == "fresh");
+        assert_eq!(selection(window, cx), None, "a screen");
+    }
+
+    #[gpui_kit::test]
+    fn a_drag_out_of_the_view_holds_to_its_edge_and_ends_released_outside(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("select-outside", tree_on(3), json!({}));
+        let (window, _) = hello(&daemon, b"", cx);
+        let from = centre(window, 6, 0, cx);
+        let far = point(px(-50.), px(5000.));
+        let mut mouse = mouse(window, cx);
+        mouse.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(far, MouseButton::Left, Modifiers::none());
+        assert_eq!(
+            selection(window, cx).as_deref(),
+            Some("world\nready"),
+            "held to column 0 of the last row"
+        );
+        let back = centre(window, 10, 0, cx);
+        let mut mouse = self::mouse(window, cx);
+        mouse.simulate_mouse_move(back, MouseButton::Left, Modifiers::none());
+        assert_eq!(selection(window, cx).as_deref(), Some("world"));
+        mouse.simulate_mouse_up(far, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(centre(window, 0, 1, cx), None, Modifiers::none());
+        assert_eq!(
+            selection(window, cx).as_deref(),
+            Some("world"),
+            "the drag ended"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_report_drag_out_of_the_view_reports_its_edge_and_the_release_there(
+        cx: &mut TestAppContext,
+    ) {
+        let daemon = FakeDaemon::start("report-outside", tree_on(3), json!({}));
+        let (window, marker) = hello(&daemon, b"\x1b[?1002h\x1b[?1006h", cx);
+        let from = centre(window, 6, 0, cx);
+        let far = point(px(-50.), px(5000.));
+        let mut mouse = mouse(window, cx);
+        mouse.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(far, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_move(
+            far + point(px(3.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        mouse.simulate_mouse_up(far, MouseButton::Left, Modifiers::none());
+        let expected: [&[u8]; 3] = [b"\x1b[<0;7;1M", b"\x1b[<32;1;24M", b"\x1b[<0;1;24m"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+        assert_eq!(selection(window, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn motion_sends_one_report_per_cell_crossed(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("report-motion", tree_on(3), json!({}));
+        let (window, marker) = hello(&daemon, b"\x1b[?1003h\x1b[?1006h", cx);
+        let (first, second) = (centre(window, 4, 2, cx), centre(window, 5, 2, cx));
+        let mut mouse = mouse(window, cx);
+        for step in 0..200 {
+            let at = if step < 100 { first } else { second };
+            mouse.simulate_mouse_move(
+                at + point(px(step as f32 % 3.), px(0.)),
+                None,
+                Modifiers::none(),
+            );
+        }
+        let expected: [&[u8]; 2] = [b"\x1b[<35;5;3M", b"\x1b[<35;6;3M"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+    }
+
+    #[gpui_kit::test]
+    fn tracking_turned_off_mid_drag_reports_nothing_more_and_selects_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let daemon = FakeDaemon::start("report-off", tree_on(3), json!({}));
+        let (window, marker) = hello(&daemon, b"\x1b[?1002h\x1b[?1006h", cx);
+        let from = centre(window, 0, 0, cx);
+        mouse(window, cx).simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: b"\x1b[?1002l\r\noff".to_vec(),
+        });
+        run_until(window, cx, "off on row 2", |cx| {
+            shown(window, cx)[2] == "off"
+        });
+        let to = centre(window, 4, 0, cx);
+        let mut mouse = mouse(window, cx);
+        mouse.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let expected: [&[u8]; 1] = [b"\x1b[<0;1;1M"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+        assert_eq!(selection(window, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_wheel_with_tracking_on_sends_at_most_a_screen_of_steps(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("report-wheel", tree_on(3), json!({}));
+        let (window, marker) = hello(&daemon, b"\x1b[?1000h\x1b[?1006h", cx);
+        mouse(window, cx).simulate_event(ScrollEvent {
+            position: centre(window, 1, 1, cx),
+            delta: lines(-1e9),
+            ..Default::default()
+        });
+        let received = received_by(&daemon, &marker, 1001);
+        assert_eq!(inputs(&received), [b"\x1b[<65;2;2M".repeat(24)]);
+        assert_eq!(rows_asked(&received), []);
+    }
+
+    #[gpui_kit::test]
+    fn a_view_dropped_mid_drag_reports_nothing_more(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("report-dropped", tree_on(3), json!({}));
+        let (window, marker) = hello(&daemon, b"\x1b[?1002h\x1b[?1006h", cx);
+        let (from, to) = (centre(window, 0, 0, cx), centre(window, 4, 0, cx));
+        mouse(window, cx).simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        daemon.send(&DaemonMessage::Tree {
+            tree: serde_json::from_value(empty_tree()).unwrap(),
+        });
+        let detach = Received::Message(ClientMessage::Detach { tab: 3 });
+        let mut gone = false;
+        run_until(window, cx, "the detach", |_| {
+            gone = gone || daemon.received().contains(&detach);
+            gone
+        });
+        let mut mouse = mouse(window, cx);
+        mouse.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        mouse.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let expected: [&[u8]; 1] = [b"\x1b[<0;1;1M"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+    }
+
+    #[gpui_kit::test]
+    fn a_paste_to_a_gisd_that_reads_nothing_blocks_the_ui_once_then_is_dropped(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (client, stop, daemon) = deaf_daemon("paste-deaf");
+        let writer = client.try_clone().unwrap();
+        let inbox = read_daemon(client).unwrap();
+        let watch = inbox.watch();
+        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+            RootView::new(Config::default(), writer, TabId(3), inbox, cx)
+        });
+        draw(window, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("x".repeat(PASTE_LIMIT)));
+        let paste = |cx: &mut TestAppContext| {
+            let started = Instant::now();
+            cx.simulate_keystrokes(window.into(), "cmd-v");
+            started.elapsed()
+        };
+        let blocked = paste(cx);
+        assert!(
+            blocked >= WRITE_TIMEOUT && blocked < WRITE_TIMEOUT * 2,
+            "the UI waited {blocked:?}"
+        );
+        run_until(window, cx, "the reader's end", |_| watch.ended());
+        assert!(paste(cx) < WRITE_TIMEOUT);
+        stop.send(()).unwrap();
+        daemon.join().unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn input_the_apps_window_registers_reaches_the_shell_as_one_frame(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("app-window-input", tree_on(3), json!({}));
+        let (window, _, marker) = app_window(&daemon, Config::default(), cx);
+        cx.simulate_input(window, "é");
+        let expected: [&[u8]; 1] = ["é".as_bytes()];
         assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
     }
 }
