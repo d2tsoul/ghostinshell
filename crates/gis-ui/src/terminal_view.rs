@@ -9,11 +9,12 @@ use gis_proto::{Client, ClientMessage, Frame};
 use gis_term::{KeyEncoder, KeyPress, Terminal};
 use gpui_kit::{
     Bounds, Context, EntityInputHandler, FocusHandle, Font, IntoElement, KeyDownEvent, Pixels,
-    Point, Render, SharedString, UTF16Selection, Window, div, font, point, prelude::*, px,
+    Point, Render, ScrollEvent, SharedString, UTF16Selection, Window, div, font, point, prelude::*,
+    px,
 };
 
 use crate::terminal_element::{PaintBuffers, TerminalElement, cell_size};
-use crate::terminal_grid::TerminalGrid;
+use crate::terminal_grid::{GridCursor, TerminalGrid};
 
 /// The most cells the view asks `gisd` for, each way. *First value.*
 pub const MAX_CELLS: u16 = 1000;
@@ -30,13 +31,24 @@ pub enum Feed<'a> {
     /// The tab's whole visible screen: the mirror starts afresh from it.
     Screen(&'a [u8]),
     Output(&'a [u8]),
+    /// The answer to the view's `rows` request `id`: `count` rows of
+    /// scrollback from row `from`, of the `history` the tab held.
+    Rows {
+        id: u64,
+        from: u64,
+        count: u64,
+        history: u64,
+        bytes: &'a [u8],
+    },
 }
 
 /// One terminal tab of `gisd`, mirrored: the visible screen and no
 /// scrollback, at the size the view was laid out at. It sends `attach` once
 /// it knows its size, `resize` when the size changes, and each key and each
 /// text the input method commits as one input frame, encoded in the
-/// mirror's modes.
+/// mirror's modes. The wheel scrolls it back through the scrollback only
+/// `gisd` holds, fetched with `rows` as it moves; a key it sends returns it
+/// to the live screen.
 pub struct TerminalView {
     tab: TabId,
     client: Rc<Client>,
@@ -55,6 +67,53 @@ pub struct TerminalView {
     /// What the input method is composing, drawn at the cursor and sent
     /// only once committed; empty when it composes nothing.
     marked: SharedString,
+    scroll: Scroll,
+    /// Wheel movement not yet a whole row, in pixels; up is positive.
+    wheel: Pixels,
+    /// The id of the one `rows` request in flight, if any; none while live.
+    asked: Option<u64>,
+    /// The id of the next `rows` request.
+    next_id: u64,
+    /// `gisd` answered that the tab holds no scrollback, and no output has
+    /// come since: the wheel asks nothing.
+    no_scrollback: bool,
+}
+
+/// Where the view is in its tab's scrollback.
+enum Scroll {
+    /// The mirror's screen, read on every draw.
+    Live,
+    /// Scrolled back: from the first answer on, the live rows shown stay as
+    /// they were then, while output goes on into the mirror.
+    Back(Back),
+}
+
+struct Back {
+    /// The rows of scrollback the first answer of this time back gave, or
+    /// the latest that brought fewer rows than asked; rows are counted from
+    /// the oldest, so this anchors every request. None until the first
+    /// answer, while the live rows are still read.
+    history: Option<u64>,
+    /// How many rows above the live screen's top row the top row shown is.
+    offset: u64,
+    /// The rows the latest answer brought; none before it.
+    fetched: Option<Fetched>,
+}
+
+/// The rows of one `rows` answer, written into a terminal the view's size,
+/// the first at its top: at most as many rows as the view shows.
+struct Fetched {
+    offset: u64,
+    terminal: Terminal,
+    grid: TerminalGrid,
+}
+
+/// The rows the view shows, top to bottom: `above` fetched rows, then the
+/// live grid's rows from its top.
+pub(crate) struct Shown<'a> {
+    live: &'a TerminalGrid,
+    fetched: Option<&'a TerminalGrid>,
+    above: u16,
 }
 
 impl TerminalView {
@@ -83,6 +142,11 @@ impl TerminalView {
                 bytes: Vec::new(),
             },
             marked: SharedString::default(),
+            scroll: Scroll::Live,
+            wheel: px(0.),
+            asked: None,
+            next_id: 1,
+            no_scrollback: false,
         })
     }
 
@@ -104,8 +168,12 @@ impl TerminalView {
     }
 
     pub fn feed(&mut self, feed: Feed<'_>, cx: &mut Context<Self>) {
+        if let Feed::Screen(_) | Feed::Output(_) = feed {
+            self.no_scrollback = false;
+        }
         match feed {
             Feed::Screen(bytes) => {
+                self.go_live();
                 let (cols, rows) = self.sent.unwrap_or(UNSIZED);
                 match Terminal::new(cols, rows, 0) {
                     Ok(mirror) => {
@@ -117,8 +185,175 @@ impl TerminalView {
                 self.mirror.write(bytes);
             }
             Feed::Output(bytes) => self.mirror.write(bytes),
+            Feed::Rows {
+                id,
+                from,
+                count,
+                history,
+                bytes,
+            } => self.answered(id, from, count, history, bytes),
         }
         cx.notify();
+    }
+
+    /// The rows the view shows.
+    pub(crate) fn shown(&self) -> Shown<'_> {
+        let fetched = match &self.scroll {
+            Scroll::Back(Back {
+                fetched: Some(fetched),
+                ..
+            }) => Some(fetched),
+            _ => None,
+        };
+        Shown {
+            live: &self.grid,
+            fetched: fetched.map(|fetched| &fetched.grid),
+            above: fetched.map_or(0, |fetched| {
+                u16::try_from(fetched.offset)
+                    .unwrap_or(u16::MAX)
+                    .min(self.grid.rows())
+            }),
+        }
+    }
+
+    /// Moves the view by the wheel: whole rows of the pixels it has moved
+    /// so far, up into the scrollback for a positive `y`.
+    fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let cell = cell_size(window.text_system(), &self.font, self.font_size()).height;
+        self.wheel += event.delta.pixel_delta(cell).y;
+        let rows = (self.wheel / cell).trunc();
+        self.wheel -= cell * rows;
+        if rows != 0. {
+            // `as` saturates, and a move that large is clamped all the same.
+            self.scroll_rows(rows as i64, cx);
+        }
+    }
+
+    /// Moves the view `rows` up into the scrollback, down for a negative
+    /// count, held to the scrollback there is and the live screen below it.
+    /// The view must be sized: before that there is nothing to scroll.
+    fn scroll_rows(&mut self, rows: i64, cx: &mut Context<Self>) {
+        if self.sent.is_none() {
+            return;
+        }
+        match &mut self.scroll {
+            Scroll::Live if rows > 0 && !self.no_scrollback => {
+                self.scroll = Scroll::Back(Back {
+                    history: None,
+                    offset: rows.unsigned_abs(),
+                    fetched: None,
+                });
+            }
+            Scroll::Live => self.wheel = px(0.),
+            Scroll::Back(back) => {
+                back.offset = back
+                    .offset
+                    .saturating_add_signed(rows)
+                    .min(back.history.unwrap_or(u64::MAX));
+                if back.offset == 0 {
+                    self.go_live();
+                }
+            }
+        }
+        self.ask();
+        cx.notify();
+    }
+
+    /// Sends the `rows` request the view needs next, unless one is in
+    /// flight: `count` 0 to learn how much scrollback there is, then the
+    /// rows from the top row shown down, no more than the view shows.
+    fn ask(&mut self) {
+        let (Scroll::Back(back), None, Some((_, rows))) = (&self.scroll, self.asked, self.sent)
+        else {
+            return;
+        };
+        let (from, count) = match back.history {
+            None => (0, 0),
+            Some(_) if back.fetched.as_ref().map(|fetched| fetched.offset) == Some(back.offset) => {
+                return;
+            }
+            Some(history) => (history - back.offset, back.offset.min(u64::from(rows))),
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        self.asked = Some(id);
+        self.send(ClientMessage::Rows {
+            id,
+            tab: self.tab.0,
+            from,
+            count,
+        });
+    }
+
+    /// Takes the answer to request `id`. Only the answer to the request in
+    /// flight is kept; any other is dropped. The first answer of a time back
+    /// freezes the live rows as they stand at its `history`; a later one's
+    /// rows replace the rows fetched before.
+    fn answered(&mut self, id: u64, from: u64, count: u64, history: u64, bytes: &[u8]) {
+        if self.asked != Some(id) {
+            return;
+        }
+        self.asked = None;
+        let (Scroll::Back(back), Some((cols, rows))) = (&mut self.scroll, self.sent) else {
+            return;
+        };
+        if let Some(anchor) = back.history {
+            let offset = anchor.saturating_sub(from);
+            if count != offset.min(u64::from(rows)) {
+                // Fewer rows than asked: the scrollback shrank since the
+                // anchor (`ESC[3J`), so the view anchors on what it holds
+                // now, or goes live if that explains nothing.
+                back.history = Some(if history < anchor { history } else { 0 });
+                back.fetched = None;
+            } else {
+                let fetched = match back.fetched.take() {
+                    Some(fetched) => Ok(fetched),
+                    None => Fetched::new(cols, rows),
+                };
+                match fetched {
+                    Ok(mut fetched) => {
+                        fetched.offset = offset;
+                        fetched.terminal.write(b"\x1bc");
+                        fetched.terminal.write(bytes);
+                        match fetched.grid.update(&fetched.terminal, &self.config.theme) {
+                            Ok(()) => back.fetched = Some(fetched),
+                            Err(err) => eprintln!(
+                                "ghostinshell: cannot read rows of tab {}: {err}",
+                                self.tab.0
+                            ),
+                        }
+                    }
+                    Err(err) => eprintln!(
+                        "ghostinshell: cannot hold rows of tab {}: {err}",
+                        self.tab.0
+                    ),
+                }
+            }
+        } else {
+            back.history = Some(history);
+            if let Err(err) = self.grid.update(&self.mirror, &self.config.theme) {
+                eprintln!("ghostinshell: cannot read tab {}: {err}", self.tab.0);
+            }
+        }
+        let held = back.history.unwrap_or(0);
+        back.offset = back.offset.min(held);
+        if held == 0 {
+            self.no_scrollback = history == 0;
+            self.go_live();
+        } else {
+            self.ask();
+        }
+    }
+
+    /// Shows the live screen again and lets go of every fetched row and of
+    /// the request in flight, whose answer is then dropped.
+    fn go_live(&mut self) {
+        if let Scroll::Back(_) = self.scroll {
+            self.scroll = Scroll::Live;
+            self.grid.redraw_all();
+        }
+        self.asked = None;
+        self.wheel = px(0.);
     }
 
     /// Asks `gisd` for the tab's screen again, after the reader dropped
@@ -156,6 +391,8 @@ impl TerminalView {
         if cols > 0 && rows > 0 {
             let size = (cols.min(MAX_CELLS), rows.min(MAX_CELLS));
             if self.sent != Some(size) {
+                self.go_live();
+                self.no_scrollback = false;
                 let (cols, rows) = size;
                 let tab = self.tab.0;
                 self.send(match self.sent {
@@ -169,6 +406,7 @@ impl TerminalView {
             }
         }
         if self.sent.is_some()
+            && let Scroll::Live | Scroll::Back(Back { history: None, .. }) = self.scroll
             && let Err(err) = self.grid.update(&self.mirror, &self.config.theme)
         {
             eprintln!("ghostinshell: cannot read tab {}: {err}", self.tab.0);
@@ -245,7 +483,9 @@ impl TerminalView {
         self.written(self.client.send(&message));
     }
 
-    fn send_input(&self) {
+    /// Sends the input frame and returns the view to live.
+    fn send_input(&mut self) {
+        self.go_live();
         self.written(self.client.send_frame(&self.input));
     }
 
@@ -282,7 +522,49 @@ impl Render for TerminalView {
             .size_full()
             .track_focus(&focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_scroll(cx.listener(Self::scroll))
             .child(TerminalElement::new(cx.entity()))
+    }
+}
+
+impl Fetched {
+    fn new(cols: u16, rows: u16) -> Result<Fetched, gis_term::Error> {
+        Ok(Fetched {
+            offset: 0,
+            terminal: Terminal::new(cols, rows, 0)?,
+            grid: TerminalGrid::new()?,
+        })
+    }
+}
+
+impl<'a> Shown<'a> {
+    pub(crate) fn rows(&self) -> u16 {
+        self.live.rows()
+    }
+
+    pub(crate) fn cols(&self) -> u16 {
+        self.live.cols()
+    }
+
+    /// The grid that holds shown row `row`, and the row there.
+    pub(crate) fn row(&self, row: u16) -> (&'a TerminalGrid, u16) {
+        match self.fetched {
+            Some(fetched) if row < self.above => (fetched, row),
+            _ => (self.live, row - self.above),
+        }
+    }
+
+    /// The live cursor, moved down with its row; none once off the view.
+    pub(crate) fn cursor(&self) -> Option<GridCursor> {
+        let cursor = self.live.cursor()?;
+        let row = cursor.row.checked_add(self.above)?;
+        (row < self.rows()).then_some(GridCursor { row, ..cursor })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn row_text(&self, row: u16) -> &'a str {
+        let (grid, row) = self.row(row);
+        grid.row_text(row)
     }
 }
 
@@ -340,7 +622,8 @@ impl EntityInputHandler for TerminalView {
     }
 
     /// New marked text replaces the old; empty text ends the composition and
-    /// sends nothing.
+    /// sends nothing. Text composed is on its way to the shell, so the view
+    /// goes live to show it at the live cursor.
     fn replace_and_mark_text_in_range(
         &mut self,
         _: Option<Range<usize>>,
@@ -349,6 +632,9 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !text.is_empty() {
+            self.go_live();
+        }
         self.marked = SharedString::from(text.to_owned());
         cx.notify();
     }
@@ -383,6 +669,7 @@ impl EntityInputHandler for TerminalView {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::collections::HashSet;
     use std::io::BufReader;
     use std::os::unix::net::UnixListener;
     use std::rc::Rc;
@@ -395,14 +682,16 @@ pub(crate) mod tests {
     use gis_proto::{
         Client, ClientMessage, DaemonMessage, Frame, PROTOCOL_VERSION, read_incoming, write_message,
     };
+    use gis_term::Terminal;
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Bounds, ElementInputHandler, EntityInputHandler, Pixels, Size,
-        TestAppContext, WindowHandle, font, point, px, size,
+        AnyWindowHandle, AppContext, Bounds, ElementInputHandler, EntityInputHandler, Pixels,
+        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle,
+        WindowOptions, font, point, px, size,
     };
     use serde_json::json;
 
-    use super::{Feed, TerminalView, WRITE_TIMEOUT};
+    use super::{Back, Feed, Scroll, TerminalView, WRITE_TIMEOUT};
     use crate::fake_daemon::{DEADLINE, FakeDaemon, Received, empty_tree};
     use crate::reader::{WAITING_LIMIT, read_daemon};
     use crate::root_view::RootView;
@@ -504,12 +793,18 @@ pub(crate) mod tests {
     /// Runs `input` on a GPUI Kit `TestInput` for the view, as the input
     /// method does, and returns the underlines of the frame it drew next.
     fn with_input_method(
-        window: WindowHandle<TerminalView>,
+        window: impl Into<AnyWindowHandle>,
         cx: &mut TestAppContext,
         input: impl FnOnce(&mut TestInput, &mut gpui_kit::App),
     ) -> Vec<gpui_kit::Underline> {
         cx.update_window(window.into(), |root, window, cx| {
-            let view = root.downcast::<TerminalView>().unwrap();
+            let view = match root.downcast::<TerminalView>() {
+                Ok(view) => view,
+                Err(root) => {
+                    let root = root.downcast::<RootView>().unwrap();
+                    root.read(cx).terminal().unwrap().clone()
+                }
+            };
             let bounds = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
             input(
                 &mut TestInput::new(ElementInputHandler::new(bounds, view), window),
@@ -888,5 +1183,572 @@ pub(crate) mod tests {
         assert!(started.elapsed() < WRITE_TIMEOUT, "{:?}", started.elapsed());
         stop.send(()).unwrap();
         daemon.join().unwrap();
+    }
+
+    /// `n1` to `n100`, each line ended, in an 80 by 24 terminal: `n78` to
+    /// `n100` on screen and 77 rows of scrollback.
+    fn hundred_lines() -> Terminal {
+        let mut terminal = Terminal::new(80, 24, 1 << 20).unwrap();
+        for n in 1..=100 {
+            terminal.write(format!("n{n}\r\n").as_bytes());
+        }
+        terminal
+    }
+
+    /// An 80 by 24 `RootView` on tab 3 of `daemon`, its reader on a thread
+    /// of its own, showing `screen`; and a clone of its connection for the
+    /// test to write markers on.
+    fn root_showing(
+        daemon: &FakeDaemon,
+        screen: &[u8],
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<RootView>, Client) {
+        cx.executor().allow_parking();
+        let client = daemon.connect();
+        let writer = client.try_clone().unwrap();
+        let marker = client.try_clone().unwrap();
+        let inbox = read_daemon(client).unwrap();
+        let window = cx.open_window(window_size(80, 24, cx), |_, cx| {
+            RootView::new(Config::default(), writer, TabId(3), inbox, cx)
+        });
+        draw(window, cx);
+        daemon.wait_for("attach", |received| attaches(received) == 1);
+        daemon.send_screen(3, screen);
+        (window, marker)
+    }
+
+    /// The view of criterion 3: `FakeDaemon` serving `hundred_lines`.
+    fn scrolling_view(
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> (FakeDaemon, WindowHandle<RootView>, Client) {
+        let daemon = FakeDaemon::start(name, empty_tree(), json!({}));
+        let terminal = hundred_lines();
+        let screen = terminal.screen_bytes().unwrap();
+        daemon.serve_rows(terminal);
+        let (window, marker) = root_showing(&daemon, &screen, cx);
+        run_until(window, cx, "n100 on row 22", |cx| {
+            shown(window, cx)[22] == "n100"
+        });
+        (daemon, window, marker)
+    }
+
+    fn with_view<R>(
+        window: WindowHandle<RootView>,
+        cx: &mut TestAppContext,
+        read: impl FnOnce(&TerminalView) -> R,
+    ) -> R {
+        window
+            .read_with(cx, |root, cx| read(root.terminal().unwrap().read(cx)))
+            .unwrap()
+    }
+
+    /// The text of each row the view shows, top to bottom.
+    fn shown(window: WindowHandle<RootView>, cx: &mut TestAppContext) -> Vec<String> {
+        with_view(window, cx, |view| {
+            let shown = view.shown();
+            (0..shown.rows())
+                .map(|row| shown.row_text(row).trim_end().to_owned())
+                .collect()
+        })
+    }
+
+    /// Fetched rows the view holds.
+    fn held(window: WindowHandle<RootView>, cx: &mut TestAppContext) -> usize {
+        with_view(window, cx, |view| match &view.scroll {
+            Scroll::Back(Back {
+                fetched: Some(fetched),
+                ..
+            }) => {
+                assert_eq!(fetched.grid.rows(), view.grid.rows());
+                usize::from(view.shown().above)
+            }
+            _ => 0,
+        })
+    }
+
+    fn is_live(window: WindowHandle<RootView>, cx: &mut TestAppContext) -> bool {
+        with_view(window, cx, |view| matches!(view.scroll, Scroll::Live))
+    }
+
+    fn wheel(window: WindowHandle<RootView>, delta: ScrollDelta, cx: &mut TestAppContext) {
+        VisualTestContext::from_window(window.into(), cx).simulate_event(ScrollEvent {
+            position: point(px(40.), px(40.)),
+            delta,
+            ..Default::default()
+        });
+    }
+
+    fn lines(y: f32) -> ScrollDelta {
+        ScrollDelta::Lines(point(0., y))
+    }
+
+    /// Moves the wheel `y` lines and runs until the view has no request in
+    /// flight and its top row reads `top`.
+    fn scroll_to(window: WindowHandle<RootView>, y: f32, top: &str, cx: &mut TestAppContext) {
+        wheel(window, lines(y), cx);
+        run_until(window, cx, &format!("{top} on top"), |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && shown(window, cx)[0] == top
+        });
+    }
+
+    /// Everything `daemon` received once a `detach` for `marker`, a tab the
+    /// view does not show, written after it on `client` arrived.
+    fn received_by(daemon: &FakeDaemon, client: &Client, marker: u64) -> Vec<Received> {
+        let detach = Received::Message(ClientMessage::Detach { tab: marker });
+        client.send(&ClientMessage::Detach { tab: marker }).unwrap();
+        daemon.wait_for("the marker", |received| received.contains(&detach))
+    }
+
+    /// The `from` and `count` of each `rows` request.
+    fn rows_asked(received: &[Received]) -> Vec<(u64, u64, u64)> {
+        received
+            .iter()
+            .filter_map(|received| match received {
+                Received::Message(ClientMessage::Rows {
+                    id, from, count, ..
+                }) => Some((*id, *from, *count)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn holding(rows: &[String], n: u32) -> bool {
+        rows.iter().any(|row| row == &format!("n{n}"))
+    }
+
+    #[gpui_kit::test]
+    fn criterion_3_the_wheel_shows_scrollback_fetched_from_gisd(cx: &mut TestAppContext) {
+        let (_daemon, window, _) = scrolling_view("scroll-lines", cx);
+        scroll_to(window, 10., "n68", cx);
+        let rows = shown(window, cx);
+        assert!(holding(&rows, 91) && !holding(&rows, 92), "{rows:?}");
+        assert_eq!(held(window, cx), 10);
+        let cursor = with_view(window, cx, |view| view.shown().cursor());
+        assert_eq!(cursor, None, "the cursor's row, 23, is below the view");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_4_trackpad_pixels_add_up_to_rows(cx: &mut TestAppContext) {
+        let (_daemon, window, _) = scrolling_view("scroll-pixels", cx);
+        let step = ScrollDelta::Pixels(point(px(0.), cell(cx).height * 2.5));
+        for _ in 0..4 {
+            wheel(window, step, cx);
+        }
+        run_until(window, cx, "n68 on top", |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && shown(window, cx)[0] == "n68"
+        });
+        let rows = shown(window, cx);
+        assert!(holding(&rows, 91) && !holding(&rows, 92), "{rows:?}");
+    }
+
+    #[gpui_kit::test]
+    fn criterion_5_pages_to_the_top_and_back_to_live(cx: &mut TestAppContext) {
+        let (daemon, window, marker) = scrolling_view("scroll-pages", cx);
+        for top in ["n54", "n30", "n6", "n1"] {
+            scroll_to(window, 24., top, cx);
+            assert!(held(window, cx) <= 24, "{} rows held", held(window, cx));
+        }
+        assert_eq!(shown(window, cx)[23], "n24");
+
+        wheel(window, lines(-500.), cx);
+        run_until(window, cx, "live with n100", |cx| {
+            is_live(window, cx) && shown(window, cx)[22] == "n100"
+        });
+        assert_eq!(held(window, cx), 0);
+        let asked = rows_asked(&received_by(&daemon, &marker, 1001));
+        assert!(
+            asked.iter().all(|&(_, _, count)| count <= 24),
+            "rows asked: {asked:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn criterion_6_output_while_scrolled_back_leaves_the_rows_shown(cx: &mut TestAppContext) {
+        let (daemon, window, _) = scrolling_view("scroll-output", cx);
+        scroll_to(window, 10., "n68", cx);
+        let before = shown(window, cx);
+
+        let more: String = (101..=105).map(|n| format!("n{n}\r\n")).collect();
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: more.clone().into_bytes(),
+        });
+        run_until(window, cx, "n105 in the mirror", |cx| {
+            with_view(window, cx, |view| {
+                let mirror = view.mirror.screen_bytes().unwrap();
+                String::from_utf8_lossy(&mirror).contains("n105")
+            })
+        });
+        assert_eq!(shown(window, cx), before);
+
+        let mut terminal = hundred_lines();
+        terminal.write(more.as_bytes());
+        daemon.send_screen(3, &terminal.screen_bytes().unwrap());
+        run_until(window, cx, "live with n105", |cx| {
+            is_live(window, cx) && shown(window, cx)[22] == "n105"
+        });
+        assert_eq!(held(window, cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn criterion_7_a_key_returns_the_view_to_live(cx: &mut TestAppContext) {
+        let (daemon, window, marker) = scrolling_view("scroll-key", cx);
+        scroll_to(window, 10., "n68", cx);
+        cx.simulate_keystrokes(window.into(), "a");
+        run_until(window, cx, "live with n100", |cx| {
+            is_live(window, cx) && shown(window, cx)[22] == "n100"
+        });
+        assert_eq!(held(window, cx), 0);
+        let expected: [&[u8]; 1] = [b"a"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+    }
+
+    #[gpui_kit::test]
+    fn a_gisd_that_never_answers_rows_leaves_keys_and_the_next_scroll_working(
+        cx: &mut TestAppContext,
+    ) {
+        let daemon = FakeDaemon::start("scroll-unanswered", empty_tree(), json!({}));
+        let screen = hundred_lines().screen_bytes().unwrap();
+        let (window, marker) = root_showing(&daemon, &screen, cx);
+        run_until(window, cx, "n100 on row 22", |cx| {
+            shown(window, cx)[22] == "n100"
+        });
+        let before = shown(window, cx);
+        wheel(window, lines(10.), cx);
+        wheel(window, lines(10.), cx);
+        let asked = rows_asked(&received_by(&daemon, &marker, 1001));
+        assert_eq!(asked, [(1, 0, 0)]);
+        assert_eq!(shown(window, cx), before);
+
+        cx.simulate_keystrokes(window.into(), "a");
+        let received = received_by(&daemon, &marker, 1002);
+        let expected: [&[u8]; 1] = [b"a"];
+        assert_eq!(inputs(&received), expected);
+        assert!(is_live(window, cx));
+
+        daemon.serve_rows(hundred_lines());
+        scroll_to(window, 10., "n68", cx);
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1003)),
+            [(1, 0, 0), (2, 0, 0), (3, 67, 10)]
+        );
+    }
+
+    /// How long a test watches for `rows` requests that must not come.
+    const QUIET: Duration = Duration::from_millis(500);
+
+    fn stay_quiet(window: WindowHandle<RootView>, cx: &mut TestAppContext) {
+        let until = Instant::now() + QUIET;
+        run_until(window, cx, "the end of the quiet", |_| {
+            Instant::now() >= until
+        });
+    }
+
+    #[gpui_kit::test]
+    fn scrollback_cleared_while_scrolled_back_re_anchors_or_returns_to_live(
+        cx: &mut TestAppContext,
+    ) {
+        let (daemon, window, marker) = scrolling_view("scroll-cleared", cx);
+        scroll_to(window, 10., "n68", cx);
+
+        let mut cut = hundred_lines();
+        cut.write(b"\x1b[3J");
+        for n in 1..=30 {
+            cut.write(format!("m{n}\r\n").as_bytes());
+        }
+        assert_eq!(cut.history_len().unwrap(), 30);
+        daemon.serve_rows(cut);
+        scroll_to(window, 10., "n88", cx);
+        stay_quiet(window, cx);
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1001)),
+            [(1, 0, 0), (2, 67, 10), (3, 57, 20), (4, 10, 20)]
+        );
+
+        let mut cleared = hundred_lines();
+        cleared.write(b"\x1b[3J");
+        assert_eq!(cleared.history_len().unwrap(), 0);
+        daemon.serve_rows(cleared);
+        wheel(window, lines(1.), cx);
+        run_until(window, cx, "live with n100", |cx| {
+            is_live(window, cx) && shown(window, cx)[22] == "n100"
+        });
+        stay_quiet(window, cx);
+        assert_eq!(held(window, cx), 0);
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1002)),
+            [(1, 0, 0), (2, 67, 10), (3, 57, 20), (4, 10, 20), (5, 9, 21)]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn composing_while_scrolled_back_goes_live_and_marks_the_live_cursor(cx: &mut TestAppContext) {
+        let (daemon, window, marker) = scrolling_view("scroll-compose", cx);
+        scroll_to(window, 10., "n68", cx);
+        let cell = cell(cx);
+        let scale = cx
+            .update_window(window.into(), |_, window, _| window.scale_factor())
+            .unwrap();
+
+        let composing = with_input_method(window, cx, |input, cx| {
+            input.compose_text(None, "に", None, cx)
+        });
+        assert!(is_live(window, cx));
+        assert_eq!(held(window, cx), 0);
+        assert_eq!(composing.len(), 1, "{composing:?}");
+        let under = composing[0].bounds;
+        let (row_23, row_24) = (
+            (cell.height * 23.).scale(scale).0,
+            (cell.height * 24.).scale(scale).0,
+        );
+        assert!(
+            under.origin.x.0.abs() <= 1. && under.origin.y.0 > row_23 && under.origin.y.0 <= row_24,
+            "the underline is at {under:?}, not under the live cursor at column 0 of row 23"
+        );
+
+        with_input_method(window, cx, |input, cx| input.commit_text("日本", cx));
+        let expected: [&[u8]; 1] = ["日本".as_bytes()];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
+    }
+
+    #[gpui_kit::test]
+    fn output_before_the_first_answer_shows_no_row_twice(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("scroll-early-output", empty_tree(), json!({}));
+        let mut terminal = hundred_lines();
+        let (window, _) = root_showing(&daemon, &terminal.screen_bytes().unwrap(), cx);
+        run_until(window, cx, "n100 on row 22", |cx| {
+            shown(window, cx)[22] == "n100"
+        });
+        wheel(window, lines(10.), cx);
+        daemon.wait_for("the first rows", |received| rows_asked(received).len() == 1);
+
+        let more: String = (101..=105).map(|n| format!("n{n}\r\n")).collect();
+        terminal.write(more.as_bytes());
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: more.into_bytes(),
+        });
+        let history = terminal.history_len().unwrap() as u64;
+        daemon.serve_rows(terminal);
+        daemon.send(&DaemonMessage::Rows {
+            id: 1,
+            tab: 3,
+            from: 0,
+            count: 0,
+            history,
+        });
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: Vec::new(),
+        });
+        run_until(window, cx, "n73 on top", |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && shown(window, cx)[0] == "n73"
+        });
+        let rows = shown(window, cx);
+        let mut seen = HashSet::new();
+        assert!(
+            rows.iter()
+                .filter(|row| !row.is_empty())
+                .all(|row| seen.insert(row)),
+            "{rows:?}"
+        );
+        assert_eq!(rows[10], "n83");
+    }
+
+    #[gpui_kit::test]
+    fn answers_not_to_the_request_in_flight_are_dropped(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("scroll-stale", empty_tree(), json!({}));
+        let terminal = hundred_lines();
+        let (window, marker) = root_showing(&daemon, &terminal.screen_bytes().unwrap(), cx);
+        run_until(window, cx, "n100 on row 22", |cx| {
+            shown(window, cx)[22] == "n100"
+        });
+        let answer = |id: u64, tab: u64, from: u64, count: u64| {
+            daemon.send(&DaemonMessage::Rows {
+                id,
+                tab,
+                from,
+                count,
+                history: 77,
+            });
+            daemon.send_frame(&Frame {
+                tab,
+                bytes: terminal
+                    .history_rows(from as usize, count as usize)
+                    .unwrap(),
+            });
+        };
+        let asked_now = |cx: &mut TestAppContext| with_view(window, cx, |view| view.asked);
+
+        wheel(window, lines(10.), cx);
+        answer(1, 4, 67, 10);
+        answer(9, 3, 67, 10);
+        answer(1, 3, 0, 0);
+        run_until(window, cx, "request 2 asked", |cx| asked_now(cx) == Some(2));
+        assert_eq!(held(window, cx), 0, "an answer for tab 4 or id 9 was kept");
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1001)),
+            [(1, 0, 0), (2, 67, 10)]
+        );
+
+        cx.simulate_keystrokes(window.into(), "a");
+        wheel(window, lines(10.), cx);
+        answer(2, 3, 67, 10);
+        run_until(window, cx, "request 3 asked", |cx| asked_now(cx) == Some(3));
+        assert_eq!(
+            held(window, cx),
+            0,
+            "an answer from before the key was kept"
+        );
+        assert_eq!(shown(window, cx)[0], "n78");
+
+        cx.simulate_window_resize(window.into(), window_size(100, 30, cx));
+        draw(window, cx);
+        assert!(is_live(window, cx));
+        answer(3, 3, 67, 10);
+        run_until(window, cx, "request 3 answered", |cx| {
+            asked_now(cx).is_none()
+        });
+        assert!(is_live(window, cx));
+        assert_eq!(held(window, cx), 0);
+    }
+
+    #[gpui_kit::test]
+    fn no_scrollback_or_no_size_moves_nothing(cx: &mut TestAppContext) {
+        let daemon = FakeDaemon::start("scroll-alternate", empty_tree(), json!({}));
+        let mut terminal = hundred_lines();
+        terminal.write(b"\x1b[?1049h\x1b[Hfull screen");
+        assert_eq!(terminal.history_len().unwrap(), 0);
+        let screen = terminal.screen_bytes().unwrap();
+        let (window, marker) = root_showing(&daemon, &screen, cx);
+        run_until(window, cx, "the alternate screen", |cx| {
+            shown(window, cx)[0] == "full screen"
+        });
+        wheel(window, lines(-5.), cx);
+        wheel(window, lines(10.), cx);
+        daemon.wait_for("the probe", |received| rows_asked(received).len() == 1);
+        let output = |text: &[u8]| {
+            daemon.send_frame(&Frame {
+                tab: 3,
+                bytes: text.to_vec(),
+            })
+        };
+        output(b"\x1b[2Hstill live");
+        run_until(window, cx, "output while the probe is out", |cx| {
+            shown(window, cx)[1] == "still live"
+        });
+        daemon.serve_rows(terminal);
+        daemon.send(&DaemonMessage::Rows {
+            id: 1,
+            tab: 3,
+            from: 0,
+            count: 0,
+            history: 0,
+        });
+        daemon.send_frame(&Frame {
+            tab: 3,
+            bytes: Vec::new(),
+        });
+        run_until(window, cx, "the answer", |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && is_live(window, cx)
+        });
+        for _ in 0..5 {
+            wheel(window, lines(10.), cx);
+        }
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1001)),
+            [(1, 0, 0)],
+            "no probe until output comes"
+        );
+
+        output(b"\x1b[3Hmore");
+        run_until(window, cx, "more on row 2", |cx| {
+            shown(window, cx)[2] == "more"
+        });
+        for _ in 0..5 {
+            wheel(window, lines(10.), cx);
+        }
+        run_until(window, cx, "the second answer", |cx| {
+            with_view(window, cx, |view| view.asked.is_none()) && is_live(window, cx)
+        });
+        assert_eq!(shown(window, cx)[0], "full screen");
+        assert_eq!(
+            rows_asked(&received_by(&daemon, &marker, 1002)),
+            [(1, 0, 0), (2, 0, 0)],
+            "one probe for output and a gesture"
+        );
+
+        let bare = FakeDaemon::start("scroll-unsized", empty_tree(), json!({}));
+        let client = Rc::new(bare.connect());
+        let view_client = Rc::clone(&client);
+        let no_size = cx.open_window(size(px(0.), px(0.)), |_, _| {
+            TerminalView::new(TabId(3), view_client, Config::default()).unwrap()
+        });
+        draw(no_size, cx);
+        no_size
+            .update(cx, |view, _, cx| view.scroll_rows(10, cx))
+            .unwrap();
+        assert_eq!(rows_asked(&received_by_now(&bare, &client)), []);
+    }
+
+    /// The app's way to a window: `gpui_kit::init`, then `gpui_kit::open_window`
+    /// with the options `main.rs` passes, which wraps `RootView` in
+    /// gpui-base's `Root`. Sized to 80 by 24 cells afterwards.
+    #[gpui_kit::test]
+    async fn the_wheel_and_a_key_work_in_a_window_opened_as_the_app_does(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let daemon = FakeDaemon::start("scroll-app-window", empty_tree(), json!({}));
+        let terminal = hundred_lines();
+        let screen = terminal.screen_bytes().unwrap();
+        daemon.serve_rows(terminal);
+        let client = daemon.connect();
+        let writer = client.try_clone().unwrap();
+        let marker = client.try_clone().unwrap();
+        let inbox = read_daemon(client).unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                cx.new(|cx| RootView::new(Config::default(), writer, TabId(3), inbox, cx))
+            })
+        });
+        let (window, root) = opening.await.unwrap();
+        cx.simulate_window_resize(window, window_size(80, 24, cx));
+        draw(window, cx);
+        daemon.wait_for("attach", |received| attaches(received) == 1);
+        daemon.send_screen(3, &screen);
+        let rows = |cx: &mut TestAppContext| {
+            root.read_with(cx, |root, cx| {
+                let view = root.terminal().unwrap().read(cx);
+                let shown = view.shown();
+                let rows: Vec<String> = (0..shown.rows())
+                    .map(|row| shown.row_text(row).trim_end().to_owned())
+                    .collect();
+                (rows, matches!(view.scroll, Scroll::Live), view.asked)
+            })
+        };
+        run_until(window, cx, "n100 on row 22", |cx| {
+            rows(cx).0.get(22).is_some_and(|row| row == "n100")
+        });
+
+        VisualTestContext::from_window(window, cx).simulate_event(ScrollEvent {
+            position: point(px(40.), px(40.)),
+            delta: lines(10.),
+            ..Default::default()
+        });
+        run_until(window, cx, "n68 on top", |cx| {
+            let (shown, _, asked) = rows(cx);
+            asked.is_none() && shown[0] == "n68"
+        });
+        let (shown, _, _) = rows(cx);
+        assert!(holding(&shown, 91) && !holding(&shown, 92), "{shown:?}");
+
+        cx.simulate_keystrokes(window, "a");
+        run_until(window, cx, "live with n100", |cx| {
+            let (shown, live, _) = rows(cx);
+            live && shown[22] == "n100"
+        });
+        let expected: [&[u8]; 1] = [b"a"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
     }
 }

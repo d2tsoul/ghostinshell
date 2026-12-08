@@ -181,6 +181,25 @@ impl RootView {
             FromDaemon::Output(frame) if frame.tab == shown => connection
                 .terminal
                 .update(cx, |view, cx| view.feed(Feed::Output(&frame.bytes), cx)),
+            FromDaemon::Rows {
+                id,
+                tab,
+                from,
+                count,
+                history,
+                bytes,
+            } if tab == shown => connection.terminal.update(cx, |view, cx| {
+                view.feed(
+                    Feed::Rows {
+                        id,
+                        from,
+                        count,
+                        history,
+                        bytes: &bytes,
+                    },
+                    cx,
+                )
+            }),
             FromDaemon::Lagged { tab } if tab == shown => {
                 connection
                     .terminal

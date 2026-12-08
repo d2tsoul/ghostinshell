@@ -11,10 +11,11 @@ use gpui_kit::{
 use crate::terminal_grid::GridCell;
 use crate::terminal_view::TerminalView;
 
-/// Paints a `TerminalView`'s grid into all the space it is given, with
-/// GPUI's text system and glyph atlas: the theme's background, cell
+/// Paints the rows a `TerminalView` shows into all the space it is given,
+/// with GPUI's text system and glyph atlas: the theme's background, cell
 /// backgrounds, the cursor, the text, then the input method's marked text
-/// at the cursor, underlined. It tells the view how many cells fit before
+/// at the cursor, underlined. Scrolled back, the rows fetched from the
+/// scrollback come first and the live grid's follow, the cursor with its row. It tells the view how many cells fit before
 /// it reads the grid, and registers the view as the window's input handler.
 pub struct TerminalElement {
     view: Entity<TerminalView>,
@@ -91,17 +92,19 @@ impl Element for TerminalElement {
         buffers.background = hsla(theme.background);
         buffers.cell_height = cell.height;
         if view.is_sized() {
-            let grid = view.grid();
-            let cursor = grid.cursor();
+            let shown = view.shown();
+            let cursor = shown.cursor();
             let at = |row: u16, col: u16| {
                 bounds.origin + point(cell.width * f32::from(col), cell.height * f32::from(row))
             };
-            for row in 0..grid.rows() {
+            let cols = shown.cols();
+            for row in 0..shown.rows() {
+                let (grid, from) = shown.row(row);
                 let mut col = 0;
-                while col < grid.cols() {
-                    let bg = grid.cell(row, col).bg;
+                while col < cols {
+                    let bg = grid.cell(from, col).bg;
                     let start = col;
-                    while col < grid.cols() && grid.cell(row, col).bg == bg {
+                    while col < cols && grid.cell(from, col).bg == bg {
                         col += 1;
                     }
                     if bg != theme.background {
@@ -120,29 +123,31 @@ impl Element for TerminalElement {
                 ));
             }
             let look = |row: u16, col: u16| {
-                let mut cell = *grid.cell(row, col);
+                let (grid, from) = shown.row(row);
+                let mut cell = *grid.cell(from, col);
                 if cursor.is_some_and(|c| (c.row, c.col) == (row, col)) {
                     cell.fg = theme.cursor_text;
                 }
                 cell
             };
             let text_system = window.text_system();
-            for row in 0..grid.rows() {
+            for row in 0..shown.rows() {
+                let (grid, from) = shown.row(row);
                 let mut col = 0;
-                while col < grid.cols() {
+                while col < cols {
                     let first = look(row, col);
                     let start = col;
                     col += 1;
                     if !first.has_text() {
                         continue;
                     }
-                    while col < grid.cols() && {
+                    while col < cols && {
                         let next = look(row, col);
                         next.has_text() && next.same_look(&first)
                     } {
                         col += 1;
                     }
-                    let text = grid.span(row, start, col);
+                    let text = grid.span(from, start, col);
                     if text.trim_start().is_empty() && !first.underline && !first.strikethrough {
                         continue;
                     }
