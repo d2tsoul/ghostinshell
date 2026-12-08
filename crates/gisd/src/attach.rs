@@ -124,8 +124,9 @@ impl Connection {
     /// after exactly the output its rows were read with; this then waits,
     /// holding no lock and not the session, until the forward thread has
     /// written it or has ended, so a connection holds one answer at a time.
-    /// Not attached, or dropped for lagging, the answer is written at once,
-    /// and a lagging attachment's new `screen` follows.
+    /// Not attached, or dropped for lagging, the answer is written at once;
+    /// a lagging attachment's new `screen` follows it within the 64 chunks
+    /// queued before the drop and the one the forward thread holds.
     pub fn rows(
         &self,
         daemon: &Daemon,
@@ -152,14 +153,36 @@ impl Connection {
             None => Err(read(&session.terminal())),
         };
         drop(session);
-        match queued {
+        let (head, body) = match queued {
             Ok(attachment) => {
-                // Hung up: the forward thread ended, having written it or not.
-                let _ = attachment.written.recv();
-                Ok(())
+                attachment.wait_written();
+                return Ok(());
             }
-            Err((head, body)) => write_answer(&mut lock(&self.writer), tab, &head, body),
-        }
+            Err(readout) => readout,
+        };
+        let mut stream = lock(&self.writer);
+        // Under the writer nothing of the tab reaches the client. Still on the
+        // subscription the rows were read with, the forward thread has not
+        // subscribed again, so its new `screen` comes after this answer. Once
+        // it has, that `screen` may be written already, and the rows are read
+        // again, in order on the new queue or, that full too, before the
+        // `screen` it brings.
+        let again = subscribed.and_then(|(attachment, used)| {
+            let now = (*lock(&attachment.subscription)).filter(|&now| now != used)?;
+            Some((attachment, now, attachment.session.upgrade()?))
+        });
+        let (head, body) = match again {
+            Some((attachment, now, session)) => match session.read_in_order(now, read) {
+                Ok(()) => {
+                    drop((stream, session));
+                    attachment.wait_written();
+                    return Ok(());
+                }
+                Err(readout) => readout,
+            },
+            None => (head, body),
+        };
+        write_answer(&mut stream, tab, &head, body)
     }
 
     /// Types into the tab. This never waits for the program: input it has
@@ -207,6 +230,12 @@ impl Drop for Connection {
 }
 
 impl Attachment {
+    /// Waits, holding nothing, until the forward thread has written the
+    /// answer queued for it, or has ended, having written it or not.
+    fn wait_written(&self) {
+        let _ = self.written.recv();
+    }
+
     fn end(&self) {
         let id = lock(&self.subscription).take();
         if let (Some(id), Some(session)) = (id, self.session.upgrade()) {
