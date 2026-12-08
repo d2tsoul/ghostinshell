@@ -200,34 +200,60 @@ fn workspace_new_opens_one_workspace_whose_shell_runs() {
     assert!(running(pid), "shell {pid} runs");
 }
 
+/// `gisd`'s resident memory, in KB.
+fn rss_kb(pid: u32) -> u64 {
+    let ps = Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap()
+}
+
 #[test]
 fn gisd_reads_a_shells_output_as_it_comes() {
     let dir = TempDir::new("output");
-    let done = dir.home().join("done");
+    let (filled, go, done) = (
+        dir.home().join("filled"),
+        dir.home().join("go"),
+        dir.home().join("done"),
+    );
     fs::write(
         dir.home().join(".zshrc"),
-        "yes 0123456789012345678901234567890123456789012345678 | head -c 52428800\n\
+        "yes 0123456789012345678901234567890123456789012345678 | head -c 1048576\n\
+         touch \"$ZDOTDIR/filled\"\n\
+         while [ ! -e \"$ZDOTDIR/go\" ]; do sleep 0.01; done\n\
+         yes 0123456789012345678901234567890123456789012345678 | head -c 2097152\n\
          touch \"$ZDOTDIR/done\"\n",
     )
     .unwrap();
     let mut gisd = Gisd::start(dir);
+    let pid = gisd.process.0.id();
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(15);
+    let wait_for = |file: &PathBuf, what: &str| {
+        while !file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{what} after {:?}",
+                started.elapsed()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
 
     assert!(matches!(
         gisd.request("workspace.new", json!({})),
         Outcome::Ok(_)
     ));
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done.exists() {
-        assert!(Instant::now() < deadline, "the .zshrc never finished");
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    let ps = Command::new("ps")
-        .args(["-o", "rss=", "-p", &gisd.process.0.id().to_string()])
-        .output()
-        .unwrap();
-    let kb: u64 = String::from_utf8_lossy(&ps.stdout).trim().parse().unwrap();
-    assert!(kb < 40 * 1024, "gisd holds {kb} KB after 50 MB of output");
+    wait_for(&filled, "the first 1 MB never ended");
+    let before = rss_kb(pid);
+    fs::write(&go, "").unwrap();
+    wait_for(&done, "the next 2 MB never ended");
+    let after = rss_kb(pid);
+    assert!(
+        after < before + 1024,
+        "gisd grew from {before} KB to {after} KB over 2 MB of output past a full scrollback"
+    );
 }
 
 #[test]
