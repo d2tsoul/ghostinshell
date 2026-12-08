@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -13,11 +13,23 @@ use crate::process_cwd::process_cwd;
 use crate::pty::{self, Pty};
 
 /// What a session's reader thread sends: every `Output`, then `Exited` once.
+/// A subscriber's queue also holds each `Read` that `Session::read_in_order`
+/// put on it, among the output.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionEvent {
     Output(Vec<u8>),
     Exited(u32),
+    /// A read of the terminal for one subscriber: `head`, then `body` when
+    /// there is one, kept apart so a large body is not copied into one
+    /// buffer while the terminal is locked.
+    Read {
+        head: Vec<u8>,
+        body: Option<Vec<u8>>,
+    },
 }
+
+/// What `Session::read_in_order` reads: the `head` and `body` of a `Read`.
+pub type Readout = (Vec<u8>, Option<Vec<u8>>);
 
 /// One program on a PTY, the `Terminal` it draws into, and the one thread
 /// that reads the PTY. `end` ends the program, reaps it and joins the
@@ -180,6 +192,37 @@ impl Session {
         lock(&self.subscribers)
             .senders
             .retain(|(each, _)| *each != id);
+    }
+
+    /// Runs `read` on the terminal under its lock and puts what it gives on
+    /// subscriber `id`'s queue, after every `Output` the terminal took before
+    /// it and before any it takes after. Gives the readout back when `id` is
+    /// not subscribed or its queue is full; a full queue drops the
+    /// subscriber, as output does.
+    pub fn read_in_order(
+        &self,
+        id: u64,
+        read: impl FnOnce(&Terminal) -> Readout,
+    ) -> Result<(), Readout> {
+        let terminal = lock(&self.terminal);
+        let (head, body) = read(&terminal);
+        let mut subscribers = lock(&self.subscribers);
+        let Some(at) = subscribers.senders.iter().position(|(each, _)| *each == id) else {
+            return Err((head, body));
+        };
+        match subscribers.senders[at]
+            .1
+            .try_send(SessionEvent::Read { head, body })
+        {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(event) | TrySendError::Disconnected(event)) => {
+                subscribers.senders.remove(at);
+                match event {
+                    SessionEvent::Read { head, body } => Err((head, body)),
+                    _ => unreachable!("the event sent is a read"),
+                }
+            }
+        }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
@@ -493,6 +536,7 @@ mod tests {
             let left = deadline.saturating_duration_since(Instant::now());
             match events.recv_timeout(left) {
                 Ok(SessionEvent::Output(bytes)) => output.extend(bytes),
+                Ok(SessionEvent::Read { .. }) => {}
                 Ok(SessionEvent::Exited(status)) => panic!("exited with {status}: {text:?}"),
                 Err(error) => panic!("{error} after 10 s: {text:?}"),
             }
@@ -523,6 +567,7 @@ mod tests {
             while let Ok(event) = events.try_recv() {
                 match event {
                     SessionEvent::Output(bytes) => output.extend(bytes),
+                    SessionEvent::Read { .. } => {}
                     SessionEvent::Exited(status) => panic!("exited with {status}"),
                 }
             }
@@ -652,7 +697,7 @@ mod tests {
         let status = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match events.recv_timeout(left) {
-                Ok(SessionEvent::Output(_)) => {}
+                Ok(SessionEvent::Output(_) | SessionEvent::Read { .. }) => {}
                 Ok(SessionEvent::Exited(status)) => break status,
                 Err(error) => panic!("no exit within 5 s: {error}"),
             }
@@ -762,7 +807,7 @@ mod tests {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match subscribed.recv_timeout(left) {
-                Ok(SessionEvent::Output(_)) => {}
+                Ok(SessionEvent::Output(_) | SessionEvent::Read { .. }) => {}
                 Ok(SessionEvent::Exited(exited)) => {
                     assert_eq!((exited, status.get()), (5, Some(&5)));
                     break;
@@ -777,6 +822,72 @@ mod tests {
             1,
             "only the subscriber holds it"
         );
+    }
+
+    /// Each read, the screen, is the screen of a terminal fed the screen
+    /// subscribed with and every `Output` queued before it. A subscriber
+    /// dropped for lagging subscribes again, as `gisd` does.
+    #[test]
+    fn a_read_in_order_comes_after_exactly_the_output_it_read() {
+        let home = Home::new();
+        let (session, _events) = login_shell(&home, &[], 80, 24);
+        let screen = |terminal: &crate::Terminal| (terminal.screen_bytes().unwrap(), None);
+        let mirror = |screen: &[u8]| {
+            let mut mirror = crate::Terminal::new(80, 24, 0).unwrap();
+            mirror.write(screen);
+            mirror
+        };
+        let (mut id, shown, mut subscribed, _) = session.subscribe().unwrap();
+        let mut shown = mirror(&shown);
+        session
+            .write_input(b"seq 1 30000; echo $((50+5))-done\r")
+            .unwrap();
+        let (deadline, mut reads) = (Instant::now() + Duration::from_secs(10), 0);
+        while !String::from_utf8_lossy(&shown.screen_bytes().unwrap()).contains("55-done") {
+            if session.read_in_order(id, screen).is_err() {
+                let (again, screen, queue, _) = session.subscribe().unwrap();
+                (id, shown, subscribed) = (again, mirror(&screen), queue);
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            loop {
+                match subscribed.recv_timeout(left) {
+                    Ok(SessionEvent::Output(bytes)) => shown.write(&bytes),
+                    Ok(SessionEvent::Read { head, body }) => {
+                        let read = mirror(&head).screen_bytes().unwrap();
+                        let expected = shown.screen_bytes().unwrap();
+                        assert_eq!(
+                            (String::from_utf8_lossy(&read), body),
+                            (String::from_utf8_lossy(&expected), None)
+                        );
+                        reads += 1;
+                        break;
+                    }
+                    other => panic!("no read within 10 s: {other:?}"),
+                }
+            }
+        }
+        assert!(reads > 1, "{reads} reads");
+    }
+
+    #[test]
+    fn a_read_for_no_subscriber_or_a_full_one_is_given_back() {
+        let home = Home::new();
+        let (session, events) = login_shell(&home, &[], 80, 24);
+        let read = |_: &crate::Terminal| (b"head".to_vec(), Some(b"body".to_vec()));
+        let given_back = Err((b"head".to_vec(), Some(b"body".to_vec())));
+        assert_eq!(session.read_in_order(7, read), given_back);
+
+        session.write_input(b"echo $((60+6))-idle\r").unwrap();
+        read_until_contains(&events, "66-idle");
+        let (id, _, stalled, _) = session.subscribe().unwrap();
+        let queued = (0..=super::QUEUE)
+            .take_while(|_| session.read_in_order(id, read).is_ok())
+            .count();
+        assert!(queued <= super::QUEUE, "{queued} reads queued");
+        assert_eq!(stalled.try_iter().count(), super::QUEUE);
+        assert_eq!(stalled.try_recv(), Err(TryRecvError::Disconnected));
+        assert_eq!(session.read_in_order(id, read), given_back);
     }
 
     #[test]
