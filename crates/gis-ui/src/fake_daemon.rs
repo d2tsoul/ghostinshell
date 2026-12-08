@@ -297,3 +297,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub fn empty_tree() -> Value {
     serde_json::to_value(gis_core::tree::Tree::new()).unwrap()
 }
+
+/// A tree as `gisd` sends it: workspace 1, selected, with pane 2 holding
+/// terminal tab `tab` alone.
+pub fn tree_on(tab: u64) -> Value {
+    use gis_core::tree::{
+        Pane, PaneId, SplitTree, Tab, TabId, TabKind, Tree, Workspace, WorkspaceId,
+    };
+    let mut tree = Tree::new();
+    tree.window.workspaces.push(Workspace {
+        id: WorkspaceId(1),
+        title: "Workspace 1".into(),
+        directory: None,
+        branch: None,
+        root: SplitTree::Leaf(PaneId(2)),
+        panes: vec![Pane {
+            id: PaneId(2),
+            tabs: vec![Tab {
+                id: TabId(tab),
+                title: "zsh".into(),
+                kind: TabKind::Terminal { pid: None },
+            }],
+            active_tab: TabId(tab),
+        }],
+        focused_pane: PaneId(2),
+        zoomed_pane: None,
+    });
+    tree.window.selected_workspace = Some(WorkspaceId(1));
+    serde_json::to_value(tree).unwrap()
+}
