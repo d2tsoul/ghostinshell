@@ -9,19 +9,27 @@ use std::time::{Duration, Instant};
 
 use gis_core::tree::{TabKind, Tree};
 use gis_proto::Client;
-use serde_json::Map;
+use serde_json::{Map, json};
 
 /// The budgets of `docs/ARCHITECTURE.md`, in MB of 1,048,576 bytes.
-const BUDGETS: [(&str, f64); 3] = [
+const BUDGETS: [(&str, f64); 5] = [
     ("app-idle", 150.0),
     ("gisd-idle", 30.0),
     ("terminal-full", 18.0),
+    ("output-2gb", 5.0),
+    ("tabs-1000", 5.0),
 ];
 
 const FULL_TERMINALS: usize = 10;
 const OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const SETTLED_MB: f64 = 1.0;
 const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
+const MORE_OUTPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const WARM_UP_TABS: usize = 10;
+const MANY_TABS: usize = 1000;
+const READINGS: usize = 30;
+const READING_INTERVAL: Duration = Duration::from_secs(1);
+const FOOTPRINT: &str = "/usr/bin/footprint";
 
 /// The size `gisd` makes a tab with, before any client attaches.
 const MADE: (u16, u16) = (80, 24);
@@ -32,6 +40,14 @@ const ATTACH: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(5);
 const OUTPUT: Duration = Duration::from_secs(120);
 const SETTLE: Duration = Duration::from_secs(30);
+const FILL: Duration = Duration::from_secs(120);
+const MORE_OUTPUT: Duration = Duration::from_secs(750);
+const FLOOR: Duration = Duration::from_secs(75);
+const FLOORS: u64 = 4;
+const WARM_UP: Duration = Duration::from_secs(30);
+const TABS: Duration = Duration::from_secs(360);
+/// How long `stop` waits for `gisd` to read as stopped after `SIGSTOP`.
+const STOPPED: Duration = Duration::from_secs(5);
 
 /// For a hang no deadline catches, such as a request `gisd` never answers:
 /// the watchdog stops everything the soak started once every wait has had
@@ -43,6 +59,11 @@ const WATCHDOG: Duration = Duration::from_secs(
         + IDLE.as_secs()
         + OUTPUT.as_secs()
         + SETTLE.as_secs()
+        + FILL.as_secs()
+        + MORE_OUTPUT.as_secs()
+        + FLOORS * FLOOR.as_secs()
+        + WARM_UP.as_secs()
+        + TABS.as_secs()
         + 60,
 );
 
@@ -60,13 +81,14 @@ struct Started {
 /// until it is done, so a caller that finds `stopped`, or calls second,
 /// goes on only once everything is stopped.
 ///
-/// `gisd` is stopped first and stays unreaped, so its pid is not reused and
-/// it reaps none of its children. A shell is killed only while its parent
-/// is that `gisd`: such a pid is still the soak's shell, alive or a zombie,
-/// and stays so until the kill, because only its stopped parent could reap
-/// it. A shell that has already left `gisd`, reaped earlier or orphaned when
-/// `gisd` died and so hung up by its closed PTY, is not signalled. Then the
-/// children are killed and reaped.
+/// `gisd` is stopped first and stays unreaped, so its pid is not reused,
+/// and once `ps` reads it as stopped (`T`) it reaps none of its children.
+/// Only then is a shell killed, and only while its parent is that `gisd`:
+/// such a pid is still the soak's shell, alive or a zombie, and stays so
+/// until the kill, because only its stopped parent could reap it. A shell
+/// that has already left `gisd`, reaped earlier or orphaned when `gisd` died
+/// and so hung up by its closed PTY, is not signalled, nor is any shell if
+/// `gisd` never reads as stopped. Then the children are killed and reaped.
 fn stop(started: &Mutex<Started>) {
     let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
     let Started {
@@ -79,8 +101,22 @@ fn stop(started: &Mutex<Started>) {
     for child in &children {
         signal(child.id(), libc::SIGSTOP);
     }
+    let stopped = gisd.is_some_and(|gisd| {
+        let deadline = Instant::now() + STOPPED;
+        while !state(gisd).starts_with('T') {
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "soak: gisd {gisd} did not read as stopped (T) within {STOPPED:?}, \
+                     so no shell is signalled; each ends when its PTY hangs up"
+                );
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    });
     for &pid in &shells {
-        if gisd.is_some() && parent(pid) == gisd {
+        if stopped && parent(pid) == gisd {
             signal(pid, libc::SIGKILL);
         }
     }
@@ -97,6 +133,15 @@ fn parent(pid: u32) -> Option<u32> {
         .output()
         .ok()?;
     String::from_utf8_lossy(&ps.stdout).trim().parse().ok()
+}
+
+/// The state of `pid`, as `ps -o state=` reads it, or "" if it is gone.
+fn state(pid: u32) -> String {
+    Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .map(|ps| String::from_utf8_lossy(&ps.stdout).trim().to_owned())
+        .unwrap_or_default()
 }
 
 fn signal(pid: u32, signal: libc::c_int) {
@@ -124,7 +169,13 @@ impl Soak {
                 "if [[ -e $ZDOTDIR/go ]]; then\n\
                  yes {line} | head -c {OUTPUT_BYTES}\n\
                  touch \"$ZDOTDIR/done-$GIS_TAB_ID\"\n\
-                 fi\n"
+                 fi\n\
+                 TRAPUSR1() {{\n\
+                 local bytes=$(<$ZDOTDIR/bytes)\n\
+                 yes {line} | head -c $bytes\n\
+                 touch \"$ZDOTDIR/printed-$bytes\"\n\
+                 }}\n\
+                 precmd() {{ touch \"$ZDOTDIR/prompt-$GIS_TAB_ID\"; }}\n"
             ),
         )
         .unwrap();
@@ -153,14 +204,22 @@ impl Soak {
         self.dir.join("home")
     }
 
-    /// Starts `program` on the soak's socket, config and home, and records its pid.
-    fn start(&self, program: &Path) -> u32 {
-        let mut started = self.started.lock().unwrap();
-        let child = Command::new(program)
+    /// `program` on the soak's socket, config and home.
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
             .env("GIS_SOCKET", self.socket())
             .env("GIS_CONFIG", self.dir.join("config.toml"))
             .env("HOME", self.home())
-            .env("ZDOTDIR", self.home())
+            .env("ZDOTDIR", self.home());
+        command
+    }
+
+    /// Starts `program` on the soak's socket, config and home, and records its pid.
+    fn start(&self, program: &Path) -> u32 {
+        let mut started = self.started.lock().unwrap();
+        let child = self
+            .command(program)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()
@@ -180,19 +239,144 @@ impl Soak {
 
     /// Polls `ready` every 50 ms until it gives a value, for at most
     /// `limit`, or until the watchdog has stopped the run.
-    fn wait_for<T>(&self, what: &str, limit: Duration, mut ready: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + limit;
+    fn wait_for<T>(&self, what: &str, limit: Duration, ready: impl FnMut() -> Option<T>) -> T {
+        self.wait_until(what, limit, Instant::now() + limit, ready)
+    }
+
+    /// `wait_for` with a deadline several waits share, `limit` after the first.
+    fn wait_until<T>(
+        &self,
+        what: &str,
+        limit: Duration,
+        deadline: Instant,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> T {
         loop {
-            assert!(
-                !self.started.lock().unwrap().stopped,
-                "the watchdog stopped the run after {WATCHDOG:?}, waiting for {what}"
-            );
+            self.going(what);
             if let Some(value) = ready() {
                 return value;
             }
             assert!(Instant::now() < deadline, "{what} took over {limit:?}");
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    fn going(&self, what: &str) {
+        assert!(
+            !self.started.lock().unwrap().stopped,
+            "the watchdog stopped the run after {WATCHDOG:?}, waiting for {what}"
+        );
+    }
+
+    /// Sends `sig` to `shell`, a pid in the soak's record, only while `ps`
+    /// reads its parent as the soak's `gisd`. The record stays locked, so
+    /// `stop` cannot run in between.
+    fn signal_shell(&self, shell: u32, sig: libc::c_int) {
+        let started = self.started.lock().unwrap();
+        assert!(
+            started.shells.contains(&shell) && started.gisd.is_some(),
+            "shell {shell} is not in the soak's record"
+        );
+        assert_eq!(
+            parent(shell),
+            started.gisd,
+            "shell {shell}'s parent is not the soak's gisd"
+        );
+        signal(shell, sig);
+    }
+
+    /// Makes `shell` print `bytes` of 80-column lines through its `TRAPUSR1`,
+    /// and waits until it has.
+    fn print(&self, shell: u32, bytes: u64, limit: Duration) {
+        fs::write(self.home().join("bytes"), bytes.to_string()).unwrap();
+        self.signal_shell(shell, libc::SIGUSR1);
+        let printed = self.home().join(format!("printed-{bytes}"));
+        self.wait_for(
+            &format!("shell {shell} to print {bytes} bytes"),
+            limit,
+            || printed.exists().then_some(()),
+        );
+    }
+
+    /// The least of `READINGS` readings 1 s apart of the app's footprint
+    /// less its `IOSurface` bytes, plus the least of `gisd`'s footprint.
+    fn floor(&self, what: &str, app: u32, gisd: u32) -> f64 {
+        let what = format!("{READINGS} readings {what}");
+        let deadline = Instant::now() + FLOOR;
+        let (mut app_least, mut gisd_least) = (f64::INFINITY, f64::INFINITY);
+        let mut surfaces_mb = 0.0;
+        for reading in 0..READINGS {
+            if reading > 0 {
+                thread::sleep(READING_INTERVAL);
+            }
+            self.going(&what);
+            assert!(Instant::now() < deadline, "{what} took over {FLOOR:?}");
+            let app_footprint = footprint(app);
+            let surfaces = iosurface_bytes(&app_footprint).unwrap_or_else(|| {
+                panic!("{FOOTPRINT} printed no IOSurface row for the app {app}:\n{app_footprint}")
+            });
+            app_least = app_least.min(mb(phys_footprint(&app_footprint, app)) - mb(surfaces));
+            gisd_least = gisd_least.min(mb(phys_footprint(&footprint(gisd), gisd)));
+            surfaces_mb = mb(surfaces);
+        }
+        eprintln!(
+            "soak: {what}: app {app_least:.2} MB less IOSurface ({surfaces_mb:.2} MB last), \
+             gisd {gisd_least:.2} MB"
+        );
+        app_least + gisd_least
+    }
+
+    /// Opens `count` terminal tabs one after another, each closed once its
+    /// shell has run the soak's `.zshrc` and is about to print its prompt,
+    /// all within `limit`. A closed tab's shell has been reaped by `gisd`,
+    /// so it leaves the soak's record.
+    fn open_and_close(&self, client: &mut Client, count: usize, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        for _ in 0..count {
+            let opened = client.request("tab.new-terminal", Map::new()).unwrap();
+            let tab = opened["tab"]
+                .as_u64()
+                .expect("tab.new-terminal gives the tab");
+            let shell = shell_of(&self.tree(client), tab)
+                .unwrap_or_else(|| panic!("tab {tab} has no shell in the tree"));
+            let prompt = self.home().join(format!("prompt-{tab}"));
+            self.wait_until(
+                &format!("tab {tab}'s shell to reach its prompt, of {count} tabs"),
+                limit,
+                deadline,
+                || prompt.exists().then_some(()),
+            );
+            let close = json!({"tab": tab}).as_object().unwrap().clone();
+            client.request("tab.close", close).unwrap();
+            assert!(
+                Instant::now() < deadline,
+                "closing tab {tab}, of {count} tabs, ended after {limit:?}"
+            );
+            self.started
+                .lock()
+                .unwrap()
+                .shells
+                .retain(|&pid| pid != shell);
+        }
+    }
+
+    /// The window `gis tree` prints, on the soak's socket and config, and
+    /// what `pgrep -P` with `gisd`'s pid prints. The tree's id counter is
+    /// left out: every tab opened moves it.
+    fn tabs_and_shells(&self, gis: &Path, gisd: u32) -> (serde_json::Value, String) {
+        let tree = self.command(gis).arg("tree").output().unwrap();
+        assert!(tree.status.success(), "gis tree failed: {tree:?}");
+        let tree: serde_json::Value = serde_json::from_slice(&tree.stdout).unwrap();
+        let pgrep = Command::new("pgrep")
+            .args(["-P", &gisd.to_string()])
+            .output()
+            .unwrap();
+        let mut shells: Vec<_> = String::from_utf8_lossy(&pgrep.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        shells.sort();
+        (tree["window"].clone(), shells.join(" "))
     }
 
     /// The tree, recording each shell it names.
@@ -254,6 +438,59 @@ fn tty_size(tty: &Path) -> Option<(u16, u16)> {
     (read == 0).then_some((size.ws_col, size.ws_row))
 }
 
+/// The shell of tab `tab` in `tree`.
+fn shell_of(tree: &Tree, tab: u64) -> Option<u32> {
+    tree.window
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.panes)
+        .flat_map(|pane| &pane.tabs)
+        .find(|each| each.id.0 == tab)
+        .and_then(|each| match each.kind {
+            TabKind::Terminal { pid } => pid,
+        })
+}
+
+/// What `footprint -f bytes -p <pid>` prints.
+fn footprint(pid: u32) -> String {
+    let out = Command::new(FOOTPRINT)
+        .args(["-f", "bytes", "-p", &pid.to_string()])
+        .output()
+        .unwrap_or_else(|err| panic!("cannot run {FOOTPRINT}: {err}"));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{FOOTPRINT} -f bytes -p {pid} failed ({}):\n{stdout}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+/// The `phys_footprint: <n> B` that `footprint` prints under "Auxiliary data".
+fn phys_footprint(footprint: &str, pid: u32) -> u64 {
+    footprint
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("phys_footprint:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("{FOOTPRINT} printed no phys_footprint for {pid}:\n{footprint}"))
+}
+
+/// The dirty bytes of the row `<n> B <n> B <n> B <regions> IOSurface`.
+fn iosurface_bytes(footprint: &str) -> Option<u64> {
+    footprint.lines().find_map(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            [dirty, "B", _, "B", _, "B", _, "IOSurface"] => dirty.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / 1024.0 / 1024.0
+}
+
 /// Resident memory of `pid` in MB, as `ps -o rss=` reads it.
 fn resident_mb(pid: u32) -> f64 {
     let ps = Command::new("ps")
@@ -291,7 +528,7 @@ fn soak() {
     let app = soak.start(&bundle.join("ghostinshell"));
     eprintln!("soak: gisd {gisd}, app {app}");
 
-    let tty = soak.wait_for("the app's workspace", WORKSPACE, || {
+    let (shell, tty) = soak.wait_for("the app's workspace", WORKSPACE, || {
         let tree = soak.tree(&mut client);
         match tree
             .window
@@ -303,7 +540,7 @@ fn soak() {
             .as_slice()
         {
             [tab] => match tab.kind {
-                TabKind::Terminal { pid: Some(shell) } => tty_of(shell),
+                TabKind::Terminal { pid: Some(shell) } => Some((shell, tty_of(shell)?)),
                 _ => None,
             },
             _ => None,
@@ -316,7 +553,7 @@ fn soak() {
         ATTACH,
         || tty_size(&tty).filter(|&size| size != MADE),
     );
-    eprintln!("soak: the app attached at {cols}x{rows}");
+    eprintln!("soak: the app attached at {cols}x{rows} to shell {shell}");
     thread::sleep(IDLE);
     let app_idle = resident_mb(app);
     let gisd_idle = resident_mb(gisd);
@@ -352,10 +589,25 @@ fn soak() {
     });
     let terminal_full = (full - app_idle - gisd_idle) / FULL_TERMINALS as f64;
 
+    fs::remove_file(soak.home().join("go")).unwrap();
+    soak.print(shell, OUTPUT_BYTES, FILL);
+    let filled = soak.floor("after the first 64 MB", app, gisd);
+    soak.print(shell, MORE_OUTPUT_BYTES, MORE_OUTPUT);
+    let output_2gb = soak.floor("after 2 GB more", app, gisd) - filled;
+
+    let gis = bundle.join("gis");
+    let before = soak.tabs_and_shells(&gis, gisd);
+    soak.open_and_close(&mut client, WARM_UP_TABS, WARM_UP);
+    let warm = soak.floor("after the warm-up tabs", app, gisd);
+    soak.open_and_close(&mut client, MANY_TABS, TABS);
+    let tabs_1000 = soak.floor("after 1,000 tabs", app, gisd) - warm;
+    let after = soak.tabs_and_shells(&gis, gisd);
+
     let mut over = Vec::new();
-    for ((name, budget), measure) in BUDGETS
-        .into_iter()
-        .zip([app_idle, gisd_idle, terminal_full])
+    for ((name, budget), measure) in
+        BUDGETS
+            .into_iter()
+            .zip([app_idle, gisd_idle, terminal_full, output_2gb, tabs_1000])
     {
         let verdict = if measure <= budget { "ok" } else { "FAIL" };
         println!("{name} {measure:.1} MB budget {budget} MB {verdict}");
@@ -364,4 +616,8 @@ fn soak() {
         }
     }
     assert!(over.is_empty(), "over budget: {over:?}");
+    assert_eq!(
+        after, before,
+        "gis tree and pgrep -P {gisd} after the 1,000 tabs differ from before the warm-up"
+    );
 }
