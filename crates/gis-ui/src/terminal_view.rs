@@ -671,8 +671,8 @@ pub(crate) mod tests {
     use gpui_kit::test::{TestInput, TestWindowExt};
     use gpui_kit::{
         AnyWindowHandle, AppContext, Bounds, ElementInputHandler, EntityInputHandler, Pixels,
-        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle, font,
-        point, px, size,
+        ScrollDelta, ScrollEvent, Size, TestAppContext, VisualTestContext, WindowHandle,
+        WindowOptions, font, point, px, size,
     };
     use serde_json::json;
 
@@ -1497,5 +1497,65 @@ pub(crate) mod tests {
             .update(cx, |view, _, cx| view.scroll_rows(10, cx))
             .unwrap();
         assert_eq!(rows_asked(&received_by_now(&bare, &client)), []);
+    }
+
+    /// The app's way to a window: `gpui_kit::init`, then `gpui_kit::open_window`
+    /// with the options `main.rs` passes, which wraps `RootView` in
+    /// gpui-base's `Root`. Sized to 80 by 24 cells afterwards.
+    #[gpui_kit::test]
+    async fn the_wheel_and_a_key_work_in_a_window_opened_as_the_app_does(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let daemon = FakeDaemon::start("scroll-app-window", empty_tree(), json!({}));
+        let terminal = hundred_lines();
+        let screen = terminal.screen_bytes().unwrap();
+        daemon.serve_rows(terminal);
+        let client = daemon.connect();
+        let writer = client.try_clone().unwrap();
+        let marker = client.try_clone().unwrap();
+        let inbox = read_daemon(client).unwrap();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
+                cx.new(|cx| RootView::new(Config::default(), writer, TabId(3), inbox, cx))
+            })
+        });
+        let (window, root) = opening.await.unwrap();
+        cx.simulate_window_resize(window, window_size(80, 24, cx));
+        draw(window, cx);
+        daemon.wait_for("attach", |received| attaches(received) == 1);
+        daemon.send_screen(3, &screen);
+        let rows = |cx: &mut TestAppContext| {
+            root.read_with(cx, |root, cx| {
+                let view = root.terminal().unwrap().read(cx);
+                let shown = view.shown();
+                let rows: Vec<String> = (0..shown.rows())
+                    .map(|row| shown.row_text(row).trim_end().to_owned())
+                    .collect();
+                (rows, matches!(view.scroll, Scroll::Live), view.asked)
+            })
+        };
+        run_until(window, cx, "n100 on row 22", |cx| {
+            rows(cx).0.get(22).is_some_and(|row| row == "n100")
+        });
+
+        VisualTestContext::from_window(window, cx).simulate_event(ScrollEvent {
+            position: point(px(40.), px(40.)),
+            delta: lines(10.),
+            ..Default::default()
+        });
+        run_until(window, cx, "n68 on top", |cx| {
+            let (shown, _, asked) = rows(cx);
+            asked.is_none() && shown[0] == "n68"
+        });
+        let (shown, _, _) = rows(cx);
+        assert!(holding(&shown, 91) && !holding(&shown, 92), "{shown:?}");
+
+        cx.simulate_keystrokes(window, "a");
+        run_until(window, cx, "live with n100", |cx| {
+            let (shown, live, _) = rows(cx);
+            live && shown[22] == "n100"
+        });
+        let expected: [&[u8]; 1] = [b"a"];
+        assert_eq!(inputs(&received_by(&daemon, &marker, 1001)), expected);
     }
 }
