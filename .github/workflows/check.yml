@@ -14,3 +14,12 @@ jobs:
         with:
           version: 0.17.1
       - run: make check
+  soak:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: make soak
