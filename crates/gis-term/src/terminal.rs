@@ -7,6 +7,7 @@ use libghostty_vt::effect::OnPtyWrite;
 use libghostty_vt::error::Error;
 use libghostty_vt::fmt::{Extras, Format, Formatter};
 use libghostty_vt::point::{Coordinate, Point};
+use libghostty_vt::render::{RenderState, Snapshot};
 use libghostty_vt::selection::Selection;
 
 /// One libghostty-vt terminal with a scrollback limit in bytes.
@@ -55,6 +56,15 @@ impl Terminal {
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<(), Error> {
         self.inner.resize(cols, rows, 0, 0)
+    }
+
+    /// Fills `state` with the visible rows and cursor, in place, and returns
+    /// what it now holds.
+    pub fn update_render_state<'alloc, 's>(
+        &self,
+        state: &'s mut RenderState<'alloc>,
+    ) -> Result<Snapshot<'alloc, 's>, Error> {
+        state.update(&self.inner)
     }
 
     /// The active screen, the alternate one when it is in use, as VT bytes that
